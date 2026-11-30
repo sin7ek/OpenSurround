@@ -30,11 +30,16 @@ async def _wait_for_named_clients(server: SendspinServer, config: Config, timeou
         connected = server.connected_clients
         found = {}
         for ep in config.endpoints:
-            needle = ep.match_name.casefold()
-            matches = [c for c in connected if needle in (c.name or "").casefold()]
+            if ep.match_client_id:
+                matches = [c for c in connected if str(c.client_id) == ep.match_client_id]
+            else:
+                needle = ep.match_name.casefold()
+                matches = [c for c in connected if needle and needle in (c.name or "").casefold()]
             if len(matches) == 1:
                 found[ep.name] = matches[0]
         if len(found) == len(config.endpoints):
+            if len({c.client_id for c in found.values()}) != len(found):
+                raise ValueError("Multiple endpoints selected the same client; use unique client IDs")
             return found
         if asyncio.get_running_loop().time() >= deadline:
             visible = [f"{c.name} ({c.client_id})" for c in connected]
