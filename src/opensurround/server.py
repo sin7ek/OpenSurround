@@ -40,6 +40,8 @@ async def _wait_for_named_clients(server: SendspinServer, config: Config, timeou
         if len(found) == len(config.endpoints):
             if len({c.client_id for c in found.values()}) != len(found):
                 raise ValueError("Multiple endpoints selected the same client; use unique client IDs")
+            for name, client in found.items():
+                _LOG.info("Endpoint %s matched %s (%s)", name, client.name, client.client_id)
             return found
         if asyncio.get_running_loop().time() >= deadline:
             visible = [f"{c.name} ({c.client_id})" for c in connected]
@@ -57,6 +59,20 @@ def _make_feeder(ep: EndpointConfig, sample_rate: int, frames_per_chunk: int) ->
     return feeder
 
 
+async def _approve_encrypted_client(server, client) -> None:
+    """Never create authenticated trust records for plaintext transition clients."""
+    connection = client.connection
+    if connection is None:
+        return
+    if not connection.is_encrypted:
+        _LOG.warning(
+            "Endpoint %s uses unauthenticated transition mode; not creating a trust record",
+            client.client_id,
+        )
+        return
+    await server.trust_unpaired(client.client_id, approved_roles={"player"})
+
+
 async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -> None:
     loop = asyncio.get_running_loop()
     state = Path(state_dir)
@@ -64,10 +80,8 @@ async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -
     if config.persist_pairings:
         pairing_store = await FileServerPairingStore.open(state / "pairings.json")
     else:
-        # In-memory pairing store: every run starts clean. Persistent records break
-        # subsequent runs with unencrypted (transition-mode) clients such as
-        # Kiosk Satellite: once "known", an unencrypted connection claiming that
-        # client_id is rejected as a possible identity spoof.
+        # Ephemeral authenticated pairing records. Plaintext clients must never
+        # be registered as trusted-unpaired, even with an in-memory store.
         pairing_store = InMemoryServerPairingStore()
     server = SendspinServer(
         loop,
@@ -77,15 +91,14 @@ async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -
         allow_noncompliant_clients=True,
         allow_unencrypted=True,
     )
-    await server.start_server(port=config.port, host=config.host, discover_clients=True)
-    _LOG.info("Sendspin server listening on %s:%s", config.host, config.port)
-    _LOG.info("Point Kiosk Satellite Sendspin 'Server' to <this-host>:%s if discovery picks Music Assistant instead.", config.port)
-
     try:
+        await server.start_server(port=config.port, host=config.host, discover_clients=True)
+        _LOG.info("Sendspin server listening on %s:%s", config.host, config.port)
+        _LOG.info("Connect SendspinLite-OWS to ws://%s:%s/sendspin", config.host, config.port)
         clients = await _wait_for_named_clients(server, config)
         if config.auto_trust_unpaired:
             for client in clients.values():
-                await server.trust_unpaired(client.client_id, approved_roles={"player"})
+                await _approve_encrypted_client(server, client)
             await asyncio.sleep(1.0)
 
         leader = next(iter(clients.values()))
