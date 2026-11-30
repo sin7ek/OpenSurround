@@ -10,6 +10,7 @@ class EndpointConfig:
     source_channels: tuple[int, ...]
     gain_db: float = 0.0
     delay_ms: float = 0.0
+    match_client_id: str | None = None
 
 @dataclass(frozen=True)
 class Config:
@@ -32,12 +33,17 @@ def load_config(path: str | Path) -> Config:
         ch = tuple(int(x) for x in cfg["source_channels"])
         if len(ch) not in (1, 2):
             raise ValueError(f"endpoint {name}: source_channels must contain 1 (mono) or 2 (stereo) channels")
+        match_id = str(cfg.get("match_client_id", "")).strip() or None
+        match_name = str(cfg.get("match_name", "")).strip()
+        if not match_id and not match_name:
+            raise ValueError(f"endpoint {name}: match_client_id or match_name required")
         endpoints.append(EndpointConfig(
             name,
-            str(cfg["match_name"]),
+            match_name,
             ch,
             gain_db=float(cfg.get("gain_db", 0.0)),
             delay_ms=float(cfg.get("delay_ms", 0.0)),
+            match_client_id=match_id,
         ))
     if len(endpoints) < 1:
         raise ValueError("configure at least one endpoint")
