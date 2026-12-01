@@ -38,3 +38,32 @@ def test_clipping_rejected():
     samples[0,0]=1
     with pytest.raises(ValueError,match="clipped"):
         analyse(samples,2,0)
+
+def test_probe_levels():
+    from opensurround.sync_signal import PEAK_LEVELS
+    for level,peak in PEAK_LEVELS.items():
+        assert np.max(np.abs(probe(0,level))) == peak
+
+def test_pairwise_and_quality():
+    samples,delays=recording()
+    result=analyse(samples,2,0)
+    assert len(result["pairwise"]) == 21
+    pair=next(p for p in result["pairwise"] if p["reference"]=="SL" and p["channel"]=="HL")
+    assert pair["median_ms"] == pytest.approx((delays[5]-delays[3])*1000/RATE,abs=.05)
+    assert result["quality_pass"]
+    assert all(r["drift_ms_per_min"] is None for r in result["summary"])
+
+def test_extended_pcm():
+    from opensurround.sync_signal import sync_pcm
+    assert sum(map(len,sync_pcm(20,960,"medium"))) == 20*CYCLE*16
+
+def test_drift():
+    samples=np.zeros((24*RATE,2))
+    for cycle in range(3):
+        for slot,ch in enumerate(CHANNELS):
+            start=RATE+cycle*CYCLE+slot*SLOT+(cycle*48 if ch==2 else 0)
+            x=probe(ch).astype(float)/32768
+            samples[start:start+len(x),0]=x
+    result=analyse(samples,3,0)
+    center=next(r for r in result["summary"] if r["channel"]=="C")
+    assert center["drift_ms_per_min"] == pytest.approx(60/7,abs=.05)
