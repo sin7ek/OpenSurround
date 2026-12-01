@@ -7,6 +7,9 @@ from uuid import UUID, uuid4
 from aiosendspin.noise.keys import Identity
 from aiosendspin.noise.trust_store import FileServerPairingStore, InMemoryServerPairingStore
 from aiosendspin.server import AudioFormat, SendspinServer
+from aiosendspin.server.compliance import ClientComplianceError
+from aiohttp import web
+from ipaddress import ip_address, ip_network
 
 from .config import Config, EndpointConfig
 from .routing import ChunkFeeder, gain_int16, split_int16_interleaved
@@ -73,6 +76,31 @@ async def _approve_encrypted_client(server, client) -> None:
     await server.trust_unpaired(client.client_id, approved_roles={"player"})
 
 
+class RestrictedSendspinServer(SendspinServer):
+    """Reject unregistered identities before they enter the client registry."""
+    def __init__(self, *args, allowed_ids, dedicated_ap=False, **kwargs):
+        self.allowed_ids = frozenset(allowed_ids)
+        self.dedicated_ap = dedicated_ap
+        super().__init__(*args, **kwargs)
+
+    def get_or_create_client(self, client_id):
+        if client_id not in self.allowed_ids:
+            _LOG.warning("Rejecting unregistered Sendspin client ID %r", client_id[:128])
+            raise ClientComplianceError("Unregistered OpenSurround client")
+        return super().get_or_create_client(client_id)
+
+    async def on_client_connect(self, request):
+        if self.dedicated_ap:
+            try:
+                allowed = ip_address(request.remote or "") in ip_network("10.77.0.0/24")
+            except ValueError:
+                allowed = False
+            if not allowed:
+                _LOG.warning("Rejecting peer outside dedicated AP subnet: %r", request.remote)
+                raise web.HTTPForbidden()
+        return await super().on_client_connect(request)
+
+
 async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -> None:
     loop = asyncio.get_running_loop()
     state = Path(state_dir)
@@ -83,16 +111,19 @@ async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -
         # Ephemeral authenticated pairing records. Plaintext clients must never
         # be registered as trusted-unpaired, even with an in-memory store.
         pairing_store = InMemoryServerPairingStore()
-    server = SendspinServer(
+    server_class = RestrictedSendspinServer if config.strict_client_ids else SendspinServer
+    restriction = {"allowed_ids": [ep.match_client_id for ep in config.endpoints], "dedicated_ap": config.host == "10.77.0.1"} if config.strict_client_ids else {}
+    server = server_class(
         loop,
         identity,
         config.server_name,
         pairing_store=pairing_store,
         allow_noncompliant_clients=True,
         allow_unencrypted=True,
+        **restriction,
     )
     try:
-        await server.start_server(port=config.port, host=config.host, discover_clients=True)
+        await server.start_server(port=config.port, host=config.host, discover_clients=not config.strict_client_ids)
         _LOG.info("Sendspin server listening on %s:%s", config.host, config.port)
         _LOG.info("Connect SendspinLite-OWS to ws://%s:%s/sendspin", config.host, config.port)
         clients = await _wait_for_named_clients(server, config)
