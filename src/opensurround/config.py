@@ -22,6 +22,7 @@ class Config:
     auto_trust_unpaired: bool
     persist_pairings: bool
     endpoints: tuple[EndpointConfig, ...]
+    strict_client_ids: bool = False
 
 
 def load_config(path: str | Path) -> Config:
@@ -47,6 +48,11 @@ def load_config(path: str | Path) -> Config:
         ))
     if len(endpoints) < 1:
         raise ValueError("configure at least one endpoint")
+    strict = server.get("strict_client_ids", all(ep.match_client_id for ep in endpoints))
+    if type(strict) is not bool:
+        raise ValueError("strict_client_ids must be boolean")
+    if strict and (any(not ep.match_client_id for ep in endpoints) or len({ep.match_client_id for ep in endpoints}) != len(endpoints)):
+        raise ValueError("strict_client_ids requires distinct explicit client IDs")
     return Config(
         server_name=str(server.get("name", "OpenSurround PoC")),
         host=str(server.get("host", "0.0.0.0")),
@@ -56,4 +62,5 @@ def load_config(path: str | Path) -> Config:
         auto_trust_unpaired=bool(server.get("auto_trust_unpaired", True)),
         persist_pairings=bool(server.get("persist_pairings", False)),
         endpoints=tuple(endpoints),
+        strict_client_ids=strict,
     )
