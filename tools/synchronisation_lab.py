@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
-from opensurround.sync_signal import RATE, CHANNELS, NAMES, SLOT, CYCLE, VERSION, probe, PEAK_LEVELS, MAX_CYCLES
+from opensurround.sync_signal import RATE, CHANNELS, NAMES, SLOT, CYCLE, VERSION, probe, PEAK_LEVELS, MAX_CYCLES, LEVEL_SLOT, LEVEL_CYCLE, level_noise
 from acoustic_lab import detect, unpack_pcm
 from engine_client import engine_request
 
@@ -165,7 +165,7 @@ class SyncLab:
         p = None
         timer = None
         try:
-            duration = cycles*7+12
+            duration = cycles*(21 if purpose == 'level' else 7)+12
             with tempfile.TemporaryFile() as err:
                 p = subprocess.Popen(["arecord","-q","-D",device,"-f","S24_3LE","-r","48000",
                     "-c","2","-d",str(duration),"-t","raw"],stdout=subprocess.PIPE,stderr=err)
@@ -189,9 +189,10 @@ class SyncLab:
                     with self.acoustic.lock:
                         self.acoustic.update_meter(raw)
                     if owned is None and frames >= RATE:
-                        response = engine_request(self.socket,"start",cycles=cycles,mode="sync",level=level)
+                        mode = "level" if purpose == "level" else "sync"
+                        response = engine_request(self.socket,"start",cycles=cycles,mode=mode,level=level)
                         owned = response["started"]
-                        if response.get("test",{}).get("mode")!="sync" or response.get("test",{}).get("level")!=level:
+                        if response.get("test",{}).get("mode")!=mode or response.get("test",{}).get("level")!=level:
                             raise RuntimeError("Engine update required")
                         result["engine_start"] = response
                         self.stage = "recording probes"
@@ -226,7 +227,7 @@ class SyncLab:
                 result["warning"] = "Endpoint connection changes after playback; inspect stream shutdown"
             self.stage = "analysing"
             result["background_dbfs"] = round(float(20*np.log10(max(np.sqrt(np.mean(samples[:RATE]**2)),1e-12))),2)
-            result.update(analyse(samples,cycles,mic_channel))
+            result.update(analyse_levels(samples,cycles,level) if purpose == "level" else analyse(samples,cycles,mic_channel))
             result["state"] = "completed" if result["complete"] else "incomplete"
             if purpose == "level":
                 result["balance"] = level_balance(result)
@@ -287,7 +288,7 @@ class SyncLab:
     def csv(self, run_id):
         data = self.read(run_id)
         out = io.StringIO()
-        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms","probe_rms_dbfs","probe_peak_dbfs","signal_rms_dbfs","estimated_snr_db","peak_margin_db","quality"])
+        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms","probe_rms_dbfs","probe_peak_dbfs","signal_rms_dbfs","estimated_snr_db","peak_margin_db","quality","local_noise_dbfs"])
         writer.writeheader()
         writer.writerows(data.get("observations",[]))
         return out.getvalue()
@@ -297,6 +298,7 @@ def level_balance(result):
     rows = result["observations"]
     endpoints = result["engine_start"]["endpoints"]
     proposed = []
+    issues = []
     for ep in endpoints:
         names = [NAMES[ch] for ch in ep["channels"] if ch in CHANNELS]
         channel_levels = []
@@ -306,16 +308,66 @@ def level_balance(result):
                       and r.get("quality")=="good"
                       and (r.get("estimated_snr_db") or 0)>=10]
             if len(values)<3 or max(values)-min(values)>3:
-                return {"eligible":False,"reason":f"{name}: require three reliable probes (SNR >= 10 dB, spread <= 3 dB)"}
+                issues.append(f"{name}: {len(values)}/3 reliable probes; require SNR >= 10 dB and spread <= 3 dB")
+                continue
             channel_levels.append(float(np.median(values)))
-        if not channel_levels:
-            return {"eligible":False,"reason":"Endpoint has no supported non-LFE channel"}
+        if not channel_levels or len(channel_levels)!=len(names):
+            continue
         proposed.append({"client_id":ep["client_id"],"player":ep["player"],"channels":names,
                          "channel_levels_dbfs":channel_levels,"level_dbfs":round(float(np.mean(channel_levels)),2),
                          "old_gain_db":ep["gain_db"]})
+    if issues or len(proposed)!=len(endpoints):
+        return {"eligible":False,"reason":"; ".join(issues) or "Unsupported endpoint","issues":issues,"endpoints":proposed}
     target = min(row["level_dbfs"] for row in proposed)
     for row in proposed:
         row["gain_db"] = round(row["old_gain_db"]+target-row["level_dbfs"],2)
         if row["gain_db"] < -30:
             return {"eligible":False,"reason":"Required attenuation exceeds 30 dB","endpoints":proposed}
     return {"eligible":True,"target_dbfs":target,"endpoints":proposed}
+
+def analyse_levels(samples, cycles, level):
+    """Measure sustained noise, not relative timing; estimate local silence noise."""
+    signal = np.asarray(samples,dtype=np.float64)
+    if np.max(np.abs(signal))>=.999999:
+        raise ValueError("Microphone clipped")
+    template = level_noise(level).astype(float)/32768
+    scores = correlate(signal[:8*RATE],template)
+    anchor = int(np.argmax(scores))
+    if scores[anchor]<.08:
+        raise ValueError("Level reference not detected")
+    observations = []
+    summary = []
+    for cycle in range(cycles):
+        for slot,ch in enumerate(CHANNELS):
+            expected=anchor+cycle*LEVEL_CYCLE+slot*LEVEL_SLOT
+            lo=max(0,expected-RATE//2)
+            hi=min(len(signal),expected+RATE//2+len(template))
+            scores=correlate(signal[lo:hi],template)
+            k=int(np.argmax(scores))
+            start=lo+k
+            score=float(scores[k])
+            # Central second avoids onset and fade; final quarter second of slot
+            # is quiet for delays inside the search window.
+            window=signal[start+RATE//2:start+3*RATE//2]
+            silence=signal[expected+int(2.6*RATE):expected+int(2.9*RATE)]
+            noise=max(float(np.mean(silence**2)),1e-20)
+            total=float(np.mean(window**2))
+            power=total-noise
+            snr=10*np.log10(power/noise) if power>0 else None
+            good=score>=.08 and k not in (0,len(scores)-1) and snr is not None and snr>=10
+            observations.append({"cycle":cycle+1,"channel":NAMES[ch],"sample":start if score>=.08 else None,
+                "correlation":round(score,4),"relative_ms":None,"probe_rms_dbfs":round(float(10*np.log10(max(total,1e-20))),2),
+                "probe_peak_dbfs":round(float(20*np.log10(max(np.max(np.abs(window)),1e-12))),2),
+                "signal_rms_dbfs":round(float(10*np.log10(power)),2) if power>0 else None,
+                "estimated_snr_db":round(float(snr),2) if snr is not None else None,
+                "local_noise_dbfs":round(float(10*np.log10(noise)),2),"peak_margin_db":None,
+                "quality":"good" if good else "low_confidence"})
+    for ch in CHANNELS:
+        rows=[r for r in observations if r["channel"]==NAMES[ch]]
+        snrs=[r["estimated_snr_db"] for r in rows if r["estimated_snr_db"] is not None]
+        summary.append({"channel":NAMES[ch],"valid":sum(r["sample"] is not None for r in rows),"expected":cycles,
+            "good":sum(r["quality"]=="good" for r in rows),"median_ms":None,"jitter_ms":None,"range_ms":None,
+            "estimated_snr_db":round(float(np.median(snrs)),2) if snrs else None,
+            "probe_rms_dbfs":round(float(np.median([r["probe_rms_dbfs"] for r in rows])),2)})
+    return {"observations":observations,"summary":summary,"complete":all(r["valid"]==cycles for r in summary),
+        "quality_pass":all(r["good"]==cycles for r in summary),"method":"sustained band-limited noise; local background subtraction"}
