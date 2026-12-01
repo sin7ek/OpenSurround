@@ -67,3 +67,23 @@ def test_drift():
     result=analyse(samples,3,0)
     center=next(r for r in result["summary"] if r["channel"]=="C")
     assert center["drift_ms_per_min"] == pytest.approx(60/7,abs=.05)
+
+def test_level_balance_attenuation_only():
+    from synchronisation_lab import level_balance
+    endpoints = [
+        {"client_id":"a","player":"Front","channels":[0,1],"gain_db":0},
+        {"client_id":"b","player":"Center","channels":[2,3],"gain_db":-2},
+        {"client_id":"c","player":"Rear","channels":[4,5],"gain_db":0},
+        {"client_id":"d","player":"Height","channels":[6,7],"gain_db":0},
+    ]
+    rows = [{"channel":name,"signal_rms_dbfs":db,"quality":"good",
+             "estimated_snr_db":20} for name,db in
+            zip(("FL","FR","C","SL","SR","HL","HR"),(-40,-40,-46,-42,-42,-36,-36))
+            for _ in range(3)]
+    result={"observations":rows,"engine_start":{"endpoints":endpoints}}
+    balance=level_balance(result)
+    assert balance["eligible"]
+    assert balance["target_dbfs"] == -46
+    assert [r["gain_db"] for r in balance["endpoints"]] == [-6,-2,-4,-10]
+    rows[0]["quality"]="low_confidence"
+    assert not level_balance(result)["eligible"]
