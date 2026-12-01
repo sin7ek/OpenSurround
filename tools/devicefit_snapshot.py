@@ -9,7 +9,10 @@ def command(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT)
 
 def stations(interface):
-    output = command("iw", "dev", interface, "station", "dump")
+    try:
+        output = command("iw", "dev", interface, "station", "dump")
+    except (OSError, subprocess.CalledProcessError):
+        output = command("sudo", "-n", "iw", "dev", interface, "station", "dump")
     result = {}
     for block in re.split(r"(?m)^Station ", output)[1:]:
         mac = block.split()[0]
