@@ -21,6 +21,27 @@ def run(*args):
     except (OSError, subprocess.SubprocessError) as exc:
         return "", str(exc) + (": " + str(exc.output).strip() if getattr(exc, "output", None) else "")
 
+POLICY_HELPER = Path("/usr/local/sbin/ows-network-policy")
+POLICY_ACTIONS = {"discover", "close", "approve", "revoke", "internet-on", "internet-off"}
+
+def network_policy(action="status", mac=""):
+    if not POLICY_HELPER.is_file():
+        return {"available": False, "error": "Network policy not installed"}
+    if action not in POLICY_ACTIONS | {"status"}:
+        raise ValueError("Invalid network action")
+    if action in ("approve", "revoke"):
+        if not isinstance(mac, str) or not re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", mac):
+            raise ValueError("Invalid MAC address")
+    else:
+        mac = ""
+    result = subprocess.run(["sudo", "-n", str(POLICY_HELPER), action],
+                            input=mac + "\n", text=True, capture_output=True, timeout=15)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip()[-1000:] or "Network policy command failed")
+    if action == "status":
+        return {"available": True, **json.loads(result.stdout)}
+    return {"ok": True}
+
 def snapshot(config, log, interface):
     port = config["server"]["port"]
     tcp, tcp_error = run("ss", "-tnH", "state", "established", f"( sport = :{port} )")
@@ -43,7 +64,7 @@ def snapshot(config, log, interface):
     for block in re.split(r"(?m)^Station ", wifi)[1:]:
         mac = block.split()[0].lower()
         fields = dict(line.strip().split(":", 1) for line in block.splitlines()[1:] if ":" in line)
-        stations.append({"mac": mac, "ip": mac_to_ip.get(mac), **{k: fields[k].strip() for k in ("signal", "tx bitrate", "rx bitrate", "tx retries", "tx failed", "tx packets") if k in fields}})
+        stations.append({"mac": mac, "ip": mac_to_ip.get(mac), **{k: fields[k].strip() for k in ("signal", "tx bitrate", "rx bitrate", "tx retries", "tx failed", "tx packets", "associated", "authorized") if k in fields}})
     try:
         with log.open("rb") as f:
             f.seek(0, 2)
@@ -66,18 +87,20 @@ def snapshot(config, log, interface):
 
 HTML = r"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenSurround · Monitor</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#10151d;color:#e4e9f1}body{max-width:1100px;margin:32px auto;padding:0 20px}h1{font-size:30px;margin-bottom:4px}h2{font-size:19px;margin-top:30px}small,p{color:#a7b5c8}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}article,pre{background:#1b2431;border:1px solid #344256;border-radius:12px;padding:16px;overflow-wrap:anywhere}pre{white-space:pre-wrap;font-size:12px;max-height:320px;overflow:auto}summary{cursor:pointer;padding:8px 0}button,input{font:inherit;padding:7px 10px;border:1px solid #536478;border-radius:6px;background:#26384a;color:#e4e9f1}button:not(:disabled){cursor:pointer}button:disabled{opacity:.45}input{width:64px}strong{color:#91d8bf}table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;padding:10px;border-bottom:1px solid #344256}#network{overflow-x:auto}.error{color:#ffb48c}</style>
-<h1>OpenSurround</h1><p>Reference platform / live diagnostics · test monitor</p><p id="status">Connecting…</p><h2>Tests</h2><article><p id="job">No managed test</p><label>Audio cycles <input id="cycles" type="number" min="1" max="20" value="2"></label> <button id="audio" onclick="action('audio')">Start 5.1.2 test</button> <button id="fit" onclick="action('devicefit')">DeviceFit (60 s)</button> <button id="stop" onclick="action('stop')">Stop test</button><p id="actionResult"></p><details><summary>Live test log</summary><pre id="joblog"></pre></details></article><h2>Configured endpoints</h2><section id="nodes"></section><h2>Live TCP & Wi-Fi</h2><div id="network"></div><p>Wi-Fi counters are cumulative; rates are last observed link rates. Endpoint logs are historical, not proof of audible output.</p><h2>Recent events</h2><details><summary>Show recent events</summary><pre id="events"></pre></details><p id="errors" class="error"></p>
+<h1>OpenSurround</h1><p>Reference platform / live diagnostics · test monitor</p><p id="status">Connecting…</p><h2>Tests</h2><article><p id="job">No managed test</p><label>Audio cycles <input id="cycles" type="number" min="1" max="20" value="2"></label> <button id="audio" onclick="action('audio')">Start 5.1.2 test</button> <button id="fit" onclick="action('devicefit')">DeviceFit (60 s)</button> <button id="stop" onclick="action('stop')">Stop test</button><p id="actionResult"></p><details><summary>Live test log</summary><pre id="joblog"></pre></details></article><h2>Configured endpoints</h2><section id="nodes"></section><h2>Network access</h2><article><p id="policyStatus">Loading…</p><p id="policyMacs"></p><div id="policyControls"><button onclick="netAction('discover')">Discovery (120 s)</button> <button onclick="netAction('close')">Close discovery</button> <button onclick="netAction('internet-on')">Internet on</button> <button onclick="netAction('internet-off')">Internet off</button><p><label>MAC <input id="policyMac" style="width:190px" placeholder="aa:bb:cc:dd:ee:ff"></label> <button onclick="netAction('approve')">Approve</button> <button onclick="netAction('revoke')">Revoke</button></p></div><p id="policyResult"></p><small>Packet filtering, not Wi-Fi association control. Discovery allows DHCP only for unknown MACs; audio still requires a registered MAC and configured client ID. Internet is optional public IPv4 forwarding.</small></article><h2>Live TCP & Wi-Fi</h2><div id="network"></div><p>Wi-Fi counters are cumulative; rates are last observed link rates. Endpoint logs are historical, not proof of audible output.</p><h2>Recent events</h2><details><summary>Show recent events</summary><pre id="events"></pre></details><p id="errors" class="error"></p>
 <script>
 const el=id=>document.getElementById(id);
 function tag(t,s){const e=document.createElement(t);e.textContent=s;return e}
 let token="";
+async function netAction(kind){if(!token)return;if(!confirm("Apply network action: "+kind+"?"))return;try{const r=await fetch("/api/network/"+kind,{method:"POST",headers:{"Content-Type":"application/json","X-OWS-Token":token},body:JSON.stringify({mac:el("policyMac").value})});const d=await r.json();el("policyResult").textContent=r.ok?"Network action applied":d.error}catch(e){el("policyResult").textContent=String(e)}}
 async function action(kind){try{const r=await fetch("/api/test/"+kind,{method:"POST",headers:{"Content-Type":"application/json","X-OWS-Token":token},body:JSON.stringify({cycles:Number(el("cycles").value)})});const d=await r.json();el("actionResult").textContent=r.ok?"Command accepted":d.error}catch(e){el("actionResult").textContent=String(e)}}
 async function refresh(){try{const response=await fetch('/api/status',{cache:'no-store'});if(!response.ok)throw Error(response.status);const d=await response.json();
 token=d.token||"";const j=d.test;el('job').textContent=j.kind?j.kind+' · '+(j.active?(j.stopping?'Stopping':'Running'):'Exit code '+j.exit_code):'No managed test';el('joblog').textContent=d.test_log||'';el('audio').disabled=!token||j.active||d.listening!==false;el('fit').disabled=!token||j.active;el('stop').disabled=!token||!j.active||j.stopping;
 el('status').textContent=(d.listening===null?'Audio listener unknown':d.listening?'Audio listener online':'Audio listener offline')+' · '+Object.keys(d.sockets).length+' TCP peers · '+d.time;
+const p=d.network_policy||{};el('policyStatus').textContent=p.available?(p.active?'Packet filter active':'Packet filter inactive')+' · '+(p.discovery?'Discovery open':'Discovery closed')+' · Internet '+(p.internet?'on':'off'):(p.error||'Policy unavailable');el('policyMacs').textContent=(p.macs||[]).join(' · ');for(const b of el('policyControls').querySelectorAll('button'))b.disabled=!token||!p.available||!p.active||j.active||d.listening!==false;
 el('nodes').replaceChildren();for(const n of d.endpoints){const a=tag('article','');a.append(tag('strong',n.name+' · '+(n.player||'Unknown')),tag('p','Channels: '+n.channels.join(', ')+' | ID: '+(n.client_id||'name matching')),tag('p','Late chunks: '+n.late_chunks_in_tail+' · disconnects: '+n.disconnects_in_tail+' (log tail)'),tag('small',n.last_summary||'No audio summary in log tail'));el('nodes').append(a)}
-const table=tag('table','');const header=tag('tr','');for(const h of ['IP / MAC','TCP','Send-Q (bytes)','RSSI','TX / RX','Retries / failed'])header.append(tag('th',h));table.append(header);
-const rows=[...d.stations];for(const ip of Object.keys(d.sockets))if(!rows.some(s=>s.ip===ip))rows.push({ip});for(const s of rows){const t=d.sockets[s.ip];const tr=tag('tr','');for(const v of [(s.ip||'Unknown IP')+' / '+(s.mac||'—'),t?'Connected':'—',t?t.send_q:'—',s.signal||'—',(s['tx bitrate']||'—')+' / '+(s['rx bitrate']||'—'),(s['tx retries']||'—')+' / '+(s['tx failed']||'—')])tr.append(tag('td',v));table.append(tr)}el('network').replaceChildren(table);el('events').textContent=d.events.join('\n')||'No matching events';el('errors').textContent=Object.entries(d.errors).filter(([k,v])=>v).map(([k,v])=>k+': '+v).join(' | ');
+const table=tag('table','');const header=tag('tr','');for(const h of ['IP / MAC','TCP','Send-Q (bytes)','RSSI','TX / RX','Retries / failed','Wi-Fi state','Policy'])header.append(tag('th',h));table.append(header);
+const rows=[...d.stations];for(const ip of Object.keys(d.sockets))if(!rows.some(s=>s.ip===ip))rows.push({ip});for(const s of rows){const t=d.sockets[s.ip];const tr=tag('tr','');for(const v of [(s.ip||'Unknown IP')+' / '+(s.mac||'—'),t?'Connected':'—',t?t.send_q:'—',s.signal||'—',(s['tx bitrate']||'—')+' / '+(s['rx bitrate']||'—'),(s['tx retries']||'—')+' / '+(s['tx failed']||'—'),s.authorized==='yes'?'Authorized':s.associated==='yes'?'Associated':'Unknown / pending',p.active&&s.mac?((p.macs||[]).includes(s.mac)?'Approved MAC':'Restricted'):'—'])tr.append(tag('td',v));table.append(tr)}el('network').replaceChildren(table);el('events').textContent=d.events.join('\n')||'No matching events';el('errors').textContent=Object.entries(d.errors).filter(([k,v])=>v).map(([k,v])=>k+': '+v).join(' | ');
 }catch(e){el('status').textContent='Dashboard refresh failed: '+e}finally{setTimeout(refresh,3000)}}refresh();
 </script></html>"""
 
@@ -163,13 +186,24 @@ def main():
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("Invalid request")
+                if self.path.startswith("/api/network/"):
+                    kind = self.path.removeprefix("/api/network/")
+                    if kind not in POLICY_ACTIONS:
+                        self.reply_json({"error": "Unknown network action"}, 404)
+                        return
+                    with controller.lock:
+                        listener, err = run("ss", "-ltnH", f"( sport = :{config['server']['port']} )")
+                        if controller.status()["active"] or err or listener.strip():
+                            raise RuntimeError("Stop audio and diagnostic tests before changing network policy")
+                        self.reply_json(network_policy(kind, data.get("mac", "")))
+                    return
                 kind = self.path.removeprefix("/api/test/")
                 if self.path not in ("/api/test/audio", "/api/test/devicefit", "/api/test/stop"):
                     self.reply_json({"error": "Unknown action"}, 404)
                     return
                 result = controller.stop() if kind == "stop" else controller.start(kind, data.get("cycles", 2))
                 self.reply_json(result)
-            except (ValueError, RuntimeError, OSError) as exc:
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 self.reply_json({"error": str(exc)}, 409)
 
         def do_GET(self):
@@ -181,7 +215,11 @@ def main():
                 job = controller.status()
                 active_log = Path(job["log"]) if job["kind"] == "audio" and job["log"] else a.log
                 data = snapshot(config, active_log, a.interface)
-                data.update(test=job, test_log=controller.tail(), token=token if a.enable_tests else None)
+                try:
+                    policy = network_policy()
+                except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                    policy = {"available": False, "error": str(exc)}
+                data.update(test=job, test_log=controller.tail(), token=token if a.enable_tests else None, network_policy=policy)
                 body, mime = json.dumps(data).encode(), "application/json"
             else:
                 self.send_error(404)
