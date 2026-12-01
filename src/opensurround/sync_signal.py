@@ -43,3 +43,40 @@ def sync_pcm(cycles, chunk_frames, level="legacy"):
         pending = pending[end:]
     if pending:
         yield pending.ljust(size,b"\0")
+
+LEVEL_SLOT = 3*RATE
+LEVEL_CYCLE = LEVEL_SLOT*len(CHANNELS)
+
+def level_noise(level):
+    """Same band and peak as timing probes, but sustained deterministic noise."""
+    if level not in PEAK_LEVELS:
+        raise ValueError("Invalid probe level")
+    n = RATE*2
+    x = np.random.default_rng(12840).standard_normal(n)
+    spectrum = np.fft.rfft(x)
+    f = np.fft.rfftfreq(n,1/RATE)
+    spectrum[(f<700)|(f>6500)] = 0
+    x = np.fft.irfft(spectrum,n=n)
+    fade = RATE//20
+    x[:fade] *= np.linspace(0,1,fade)
+    x[-fade:] *= np.linspace(1,0,fade)
+    return np.rint(PEAK_LEVELS[level]*x/np.max(np.abs(x))).astype("<i2")
+
+def level_pcm(cycles, chunk_frames, level="legacy"):
+    if cycles != 3:
+        raise ValueError("Level calibration requires three cycles")
+    frames = np.zeros((LEVEL_CYCLE,8),dtype="<i2")
+    x = level_noise(level)
+    for slot,ch in enumerate(CHANNELS):
+        frames[slot*LEVEL_SLOT:slot*LEVEL_SLOT+len(x),ch] = x
+    cycle = frames.tobytes()
+    size = chunk_frames*16
+    pending = b""
+    for _ in range(cycles):
+        pending += cycle
+        end = len(pending)//size*size
+        for offset in range(0,end,size):
+            yield pending[offset:offset+size]
+        pending = pending[end:]
+    if pending:
+        yield pending.ljust(size,b"\0")
