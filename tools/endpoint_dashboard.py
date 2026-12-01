@@ -64,7 +64,7 @@ def snapshot(config, log, interface):
     listener, listener_error = run("ss", "-ltnH", f"( sport = :{port} )")
     return {"time": datetime.datetime.now().astimezone().isoformat(), "listening": bool(listener.strip()) if not listener_error else None, "endpoints": endpoints, "sockets": sockets, "stations": stations, "errors": {"tcp": tcp_error, "wifi": wifi_error, "log": log_error, "listener": listener_error}, "events": list(deque((line for line in lines if any(word in line for word in ("stream/start", "Connection disconnected", "WebSocket error", "Endpoint ", "End of WAV", "TimeoutError", "Rejecting"))), maxlen=40))}
 
-HTML = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenSurround · Monitor</title><style>
+HTML = r"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenSurround · Monitor</title><style>
 :root{color-scheme:dark;font:16px system-ui;background:#10151d;color:#e4e9f1}body{max-width:1100px;margin:32px auto;padding:0 20px}h1{font-size:30px;margin-bottom:4px}h2{font-size:19px;margin-top:30px}small,p{color:#a7b5c8}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}article,pre{background:#1b2431;border:1px solid #344256;border-radius:12px;padding:16px;overflow-wrap:anywhere}pre{white-space:pre-wrap;font-size:12px}strong{color:#91d8bf}table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;padding:10px;border-bottom:1px solid #344256}#network{overflow-x:auto}.error{color:#ffb48c}</style>
 <h1>OpenSurround</h1><p>Reference platform / live diagnostics · test monitor</p><p id="status">Connecting…</p><h2>Tests</h2><article><p id="job">No managed test</p><label>Audio cycles <input id="cycles" type="number" min="1" max="20" value="2"></label> <button id="audio" onclick="action('audio')">Start 5.1.2 test</button> <button id="fit" onclick="action('devicefit')">DeviceFit (60 s)</button> <button id="stop" onclick="action('stop')">Stop test</button><p id="actionResult"></p><pre id="joblog"></pre></article><h2>Configured endpoints</h2><section id="nodes"></section><h2>Live TCP & Wi-Fi</h2><div id="network"></div><p>Wi-Fi counters are cumulative; rates are last observed link rates. Endpoint logs are historical, not proof of audible output.</p><h2>Recent events</h2><pre id="events"></pre><p id="errors" class="error"></p>
 <script>
@@ -94,13 +94,22 @@ def main():
         config = tomllib.load(f)
     from dashboard_test_controller import TestController
     password = os.environ.get("OWS_DASHBOARD_PASSWORD", "")
+    if a.enable_tests and a.host not in ("127.0.0.1", "localhost"):
+        p.error("Test controls require loopback; access via SSH tunnel or trusted HTTPS reverse proxy")
     if a.enable_tests and len(password) < 16:
         p.error("Set OWS_DASHBOARD_PASSWORD to at least 16 characters")
     expected = "Basic " + base64.b64encode(("ows:" + password).encode()).decode()
     token = secrets.token_urlsafe(32)
     controller = TestController(Path(__file__).resolve().parents[1], a.config, config["server"]["port"], Path(__file__).resolve().parents[1] / "dashboard-runs", run)
     class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(10)
+
         def authorized(self):
+            if a.enable_tests and self.headers.get("Host") not in (f"127.0.0.1:{a.port}", f"localhost:{a.port}"):
+                self.send_error(403)
+                return False
             if not a.enable_tests or hmac.compare_digest(self.headers.get("Authorization", "").encode(), expected.encode()):
                 return True
             self.send_response(401)
@@ -119,6 +128,9 @@ def main():
 
         def do_POST(self):
             if not self.authorized():
+                return
+            if self.headers.get("Origin") not in (f"http://127.0.0.1:{a.port}", f"http://localhost:{a.port}"):
+                self.reply_json({"error": "Invalid origin"}, 403)
                 return
             if not a.enable_tests or not hmac.compare_digest(self.headers.get("X-OWS-Token", "").encode(), token.encode()):
                 self.reply_json({"error": "Test controls disabled or invalid token"}, 403)
