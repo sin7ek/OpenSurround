@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Reference AP packet access policy. Install as root-owned executable."""
+import fcntl
 import json
 import os
 import re
@@ -35,19 +36,24 @@ def save(d):
 def rules(d):
     macs = ", ".join(sorted(set(d["macs"])))
     elements = f"elements = {{ {macs} }};" if macs else ""
+    forward_drop = 'iifname "wlp2s0" counter drop' if not d["internet"] else ""
     return f"""table inet {TABLE} {{
  set approved {{ type ether_addr; {elements} }}
  set discovery {{ type ifname; flags timeout; }}
  chain input {{
   type filter hook input priority -10; policy accept;
   ip daddr 10.77.0.1 tcp dport {{ 8927, 8938 }} iifname != "wlp2s0" counter drop
-  iifname "wlp2s0" iifname @discovery return
+  iifname "wlp2s0" iifname @discovery udp dport 67 return
   iifname "wlp2s0" ether saddr != @approved counter drop
+  iifname "wlp2s0" udp dport {{ 53, 67 }} return
+  iifname "wlp2s0" tcp dport 53 return
+  iifname "wlp2s0" ip daddr 10.77.0.1 tcp dport {{ 8927, 8938 }} return
+  iifname "wlp2s0" counter drop
  }}
  chain forward {{
   type filter hook forward priority -10; policy accept;
   iifname "wlp2s0" ether saddr != @approved counter drop
-  {"iifname \"wlp2s0\" counter drop" if not d["internet"] else ""}
+  {forward_drop}
  }}
 }}
 """
@@ -61,7 +67,11 @@ def apply(d):
 def main():
     if os.geteuid() != 0 or len(sys.argv) != 2:
         raise SystemExit("Root and one fixed action required")
-    action = sys.argv[1]
+    with open("/run/lock/ows-network-policy.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        execute(sys.argv[1])
+
+def execute(action):
     if action == "init":
         if not STATE.exists():
             save({"macs": DEFAULT, "internet": False})
