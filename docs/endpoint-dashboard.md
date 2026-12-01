@@ -4,8 +4,18 @@ Run from the reference platform checkout as the normal OpenSurround user.
 
 Read-only: `python3 tools/endpoint_dashboard.py --config configs/8ch-local.toml --log opensurround-resilience-v2.log`.
 
-Test mode: set OWS_DASHBOARD_PASSWORD to a unique password of at least 16 characters, then add `--enable-tests`. Test mode binds to loopback only. Forward port 8098 over SSH (e.g. `ssh -L 8098:127.0.0.1:8098 opensurround@192.168.1.158`) and browse http://127.0.0.1:8098, user ows. Do not expose the HTTP control interface publicly.
+Test mode: set OWS_DASHBOARD_PASSWORD to a unique password of at least 16 characters, then add `--enable-tests`. Test mode supports loopback or an explicit private IPv4 LAN address. HTTP is not encrypted; use only a trusted LAN without port forwarding. Forward port 8098 over SSH (e.g. `ssh -L 8098:127.0.0.1:8098 opensurround@192.168.1.158`) and browse http://127.0.0.1:8098, user ows. Do not expose the HTTP control interface publicly.
 
-Audio tests generate the existing eight-channel identification WAV (1–20 cycles) and launch the current OpenSurround CLI in the repository virtual environment. Stop sends SIGINT to the owned process. Tests still use the existing endpoint wait timeout; a failed test does not shut down the dashboard. DeviceFit uses its existing 60-second sampler and may require privileges for iw; failure is reported in the test log. The dashboard itself must not run as root. No sudo configuration is changed. Each job has a separate log; generated WAVs and logs are retained under dashboard-runs and currently need manual cleanup. The browser displays the last 32 KiB of the current/last job log. A dashboard restart does not recover process ownership or historical job state. External CLI processes are not managed by the dashboard.
+Audio tests generate the existing eight-channel identification WAV (1–20 cycles) and launch the current OpenSurround CLI in the repository virtual environment. Stop sends SIGINT to the owned process. Tests still use the existing endpoint wait timeout; a failed test does not shut down the dashboard. DeviceFit uses its existing 60-second sampler and may require privileges for iw; failure is reported in the test log. The dashboard itself must not run as root. No sudo configuration is changed. Each job has a separate log; generated WAVs and logs are retained under dashboard-runs and currently need manual cleanup. The browser displays the last 32 KiB of the current/last job log. A dashboard restart does not recover historical job state. Under the installed systemd service, child processes are stopped with the service. External CLI processes are not managed by the dashboard.
 
 Endpoint status is inferred from socket snapshots and log excerpts, not physical playback. Individual speaker tests, persistent audio server, managed OTA and calibration remain future work.
+
+## Persistent LAN service
+
+Stop any manually launched dashboard before installation. Run as the normal user:
+
+```bash
+bash tools/install_dashboard_service.sh 192.168.1.158
+```
+
+The installer creates a private password file at ~/.config/opensurround/dashboard.password (mode 0600), enables user lingering via sudo loginctl, and installs an enabled systemd user unit. Existing passwords are retained on reinstall. The dashboard starts at boot, survives logout, and restarts after failure. The chosen LAN IP must remain assigned to the NUC. To upgrade after git pull: systemctl --user restart opensurround-dashboard.service. To inspect: journalctl --user -u opensurround-dashboard.service -n 50. To disable: systemctl --user disable --now opensurround-dashboard.service. To change the password, stop the unit, edit the private file without exposing it in shell history, and restart. No broad sudo rights are added. Wi-Fi monitoring and DeviceFit can use an optional exact-command sudoers rule for iw dev wlp2s0 station dump.
