@@ -11,8 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
-from opensurround.sync_signal import RATE, CHANNELS, NAMES, SLOT, CYCLE, VERSION, probe
-from acoustic_lab import detect, unpack_pcm, levels
+from opensurround.sync_signal import RATE, CHANNELS, NAMES, SLOT, CYCLE, VERSION, probe, PEAK_LEVELS, MAX_CYCLES
+from acoustic_lab import detect, unpack_pcm
 from engine_client import engine_request
 
 def correlate(signal, template):
@@ -25,7 +25,8 @@ def correlate(signal, template):
     return np.abs(corr[:count])/np.sqrt(window_energy*np.sum(template*template))
 
 def analyse(samples, cycles, mic_channel):
-    signal = samples[:,mic_channel].astype(float)
+    signal = samples if samples.ndim == 1 else samples[:,mic_channel]
+    signal = signal.astype(np.float64,copy=False)
     if np.max(np.abs(signal)) >= .999999:
         raise ValueError("Microphone clipped; lower playback level")
     # Normalize each matched-filter window. Anchor the first FL probe in
@@ -37,6 +38,8 @@ def analyse(samples, cycles, mic_channel):
     if scores[anchor] < .15:
         raise ValueError("FL reference not detected with sufficient correlation")
     observations = []
+    background_power = float(np.mean(signal[:RATE]**2))
+    background_power = max(background_power,1e-20)
     radius = int(.35*RATE)
     for cycle in range(cycles):
         for slot, channel in enumerate(CHANNELS):
@@ -45,17 +48,26 @@ def analyse(samples, cycles, mic_channel):
             lo = max(0,expected-radius)
             hi = min(len(signal),expected+radius+len(x))
             row = {"cycle":cycle+1,"channel":NAMES[channel],"sample":None,
-                   "correlation":None,"relative_ms":None,"probe_rms_dbfs":None,"probe_peak_dbfs":None}
+                   "correlation":None,"relative_ms":None,"probe_rms_dbfs":None,"probe_peak_dbfs":None,"estimated_snr_db":None,"peak_margin_db":None,"quality": "missing"}
             if hi-lo >= len(x):
                 c = correlate(signal[lo:hi],x)
                 k = int(np.argmax(c))
                 score = float(c[k])
                 row["correlation"] = round(score,4)
+                # Exclude the main correlation lobe when searching for competing arrivals.
+                guard = int(.003*RATE)
+                competitor = max(float(np.max(c[:max(0,k-guard)],initial=0)),float(np.max(c[k+guard:],initial=0)),1e-12)
+                margin = 20*np.log10(max(score,1e-12)/competitor)
+                row["peak_margin_db"] = round(float(margin),2)
                 if score >= .15 and k not in (0,len(c)-1):
                     row["sample"] = lo+k
                     window = signal[lo+k:lo+k+len(x)]
                     row["probe_rms_dbfs"] = round(float(20*np.log10(max(np.sqrt(np.mean(window*window)),1e-12))),2)
                     row["probe_peak_dbfs"] = round(float(20*np.log10(max(np.max(np.abs(window)),1e-12))),2)
+                    power = float(np.mean(window**2)) - background_power
+                    snr = 10*np.log10(power/background_power) if power > 0 else None
+                    row["estimated_snr_db"] = round(float(snr),2) if snr is not None else None
+                    row["quality"] = "good" if score >= .25 and margin >= 3 and snr is not None and snr >= 6 else "low_confidence"
             observations.append(row)
     for cycle in range(1,cycles+1):
         rows = [r for r in observations if r["cycle"]==cycle]
@@ -68,11 +80,25 @@ def analyse(samples, cycles, mic_channel):
         rows = [r for r in observations if r["channel"]==NAMES[channel]]
         values = [r["relative_ms"] for r in rows if r["relative_ms"] is not None]
         rms = [r["probe_rms_dbfs"] for r in rows if r["probe_rms_dbfs"] is not None]
-        summary.append({"probe_rms_dbfs":round(float(np.median(rms)),2) if rms else None,"channel":NAMES[channel],"valid":len(values),"expected":cycles,
+        valid_rows = [r for r in rows if r["relative_ms"] is not None]
+        drift = float(np.polyfit([(r["cycle"]-1)*CYCLE/RATE/60 for r in valid_rows],values,1)[0]) if len(values)>=3 else None
+        snrs = [r["estimated_snr_db"] for r in rows if r["estimated_snr_db"] is not None]
+        summary.append({"drift_ms_per_min":round(drift,4) if drift is not None else None,"good":sum(r["quality"]=="good" for r in valid_rows),"estimated_snr_db":round(float(np.median(snrs)),2) if snrs else None,"probe_rms_dbfs":round(float(np.median(rms)),2) if rms else None,"channel":NAMES[channel],"valid":len(values),"expected":cycles,
             "median_ms":round(float(np.median(values)),4) if values else None,
             "jitter_ms":round(float(np.std(values,ddof=1)),4) if len(values)>1 else None,
             "range_ms":round(max(values)-min(values),4) if values else None})
-    return {"observations":observations,"summary":summary,
+    pairwise = []
+    for i,a in enumerate(CHANNELS):
+        for b in CHANNELS[i+1:]:
+            values = []
+            for cycle in range(1,cycles+1):
+                rows = {r["channel"]:r for r in observations if r["cycle"]==cycle}
+                x,y = rows[NAMES[a]],rows[NAMES[b]]
+                if x["sample"] is not None and y["sample"] is not None:
+                    values.append((y["sample"]-x["sample"]-(CHANNELS.index(b)-i)*SLOT)*1000/RATE)
+            pairwise.append({"reference":NAMES[a],"channel":NAMES[b],"valid":len(values),"median_ms":round(float(np.median(values)),4) if values else None,"sd_ms":round(float(np.std(values,ddof=1)),4) if len(values)>1 else None})
+    return {"observations":observations,"summary":summary,"pairwise":pairwise,
+            "quality_pass":all(r["good"]==cycles for r in summary),
             "complete":all(r["valid"]==cycles for r in summary),
             "reference":"FL within each cycle",
             "method":"strongest normalized correlation; not guaranteed direct arrival"}
@@ -95,9 +121,11 @@ class SyncLab:
             return {"active":self.active,"stage":self.stage,"result":self.result,
                     "history":[p.stem for p in history]}
 
-    def start(self, cycles, mic_channel):
-        if type(cycles) is not int or not 2 <= cycles <= 5:
-            raise ValueError("Choose 2–5 cycles")
+    def start(self, cycles, mic_channel, level="legacy"):
+        if not isinstance(level,str) or level not in PEAK_LEVELS:
+            raise ValueError("Invalid probe level")
+        if type(cycles) is not int or not 2 <= cycles <= MAX_CYCLES:
+            raise ValueError("Choose 2–20 cycles")
         if type(mic_channel) is not int or mic_channel not in (0,1):
             raise ValueError("Choose microphone capture channel 1 or 2")
         with self.lock, self.acoustic.lock:
@@ -118,15 +146,15 @@ class SyncLab:
             self.cancel.clear()
             self.stage = "preparing"
             self.result = None
-            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine),daemon=True).start()
+            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine,level),daemon=True).start()
 
     def stop(self):
         self.cancel.set()
 
-    def run(self, device, cycles, mic_channel, before):
+    def run(self, device, cycles, mic_channel, before, level):
         run_id = uuid4().hex
         result = {"id":run_id,"started":time.time(),"cycles":cycles,"mic_channel":mic_channel+1,
-                  "probe_version":VERSION,"rate":RATE,"engine_before":before,
+                  "analysis_version":2,"probe_level":level,"probe_peak_dbfs":round(20*np.log10(PEAK_LEVELS[level]/32767),2),"probe_version":VERSION,"rate":RATE,"engine_before":before,
                   "state":"failed"}
         owned = None
         p = None
@@ -138,7 +166,8 @@ class SyncLab:
                     "-c","2","-d",str(duration),"-t","raw"],stdout=subprocess.PIPE,stderr=err)
                 timer = threading.Timer(duration+5,p.kill)
                 timer.start()
-                chunks = []
+                # Keep only the selected microphone channel, bounded by duration.
+                samples = np.empty(duration*RATE,dtype=np.float32)
                 frames = 0
                 self.stage = "recording background"
                 while True:
@@ -147,14 +176,17 @@ class SyncLab:
                     raw = p.stdout.read(4800*6)
                     if not raw:
                         break
-                    chunks.append(raw)
-                    frames += len(raw)//6
+                    block = unpack_pcm(raw)[:,mic_channel]
+                    if frames+len(block)>len(samples):
+                        raise RuntimeError("Capture exceeded expected length")
+                    samples[frames:frames+len(block)] = block
+                    frames += len(block)
                     with self.acoustic.lock:
                         self.acoustic.update_meter(raw)
                     if owned is None and frames >= RATE:
-                        response = engine_request(self.socket,"start",cycles=cycles,mode="sync")
+                        response = engine_request(self.socket,"start",cycles=cycles,mode="sync",level=level)
                         owned = response["started"]
-                        if response.get("test",{}).get("mode")!="sync":
+                        if response.get("test",{}).get("mode")!="sync" or response.get("test",{}).get("level")!=level:
                             raise RuntimeError("Engine update required")
                         result["engine_start"] = response
                         self.stage = "recording probes"
@@ -188,8 +220,7 @@ class SyncLab:
             if changes:
                 result["warning"] = "Endpoint connection changes after playback; inspect stream shutdown"
             self.stage = "analysing"
-            samples = unpack_pcm(b"".join(chunks))
-            result["background_dbfs"] = levels(samples[:RATE])[mic_channel]["rms_dbfs"]
+            result["background_dbfs"] = round(float(20*np.log10(max(np.sqrt(np.mean(samples[:RATE]**2)),1e-12))),2)
             result.update(analyse(samples,cycles,mic_channel))
             result["state"] = "completed" if result["complete"] else "incomplete"
         except Exception as exc:
@@ -236,7 +267,7 @@ class SyncLab:
     def csv(self, run_id):
         data = self.read(run_id)
         out = io.StringIO()
-        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms","probe_rms_dbfs","probe_peak_dbfs"])
+        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms","probe_rms_dbfs","probe_peak_dbfs","estimated_snr_db","peak_margin_db","quality"])
         writer.writeheader()
         writer.writerows(data.get("observations",[]))
         return out.getvalue()
