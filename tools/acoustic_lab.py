@@ -1,0 +1,190 @@
+"""Explicit, bounded acoustic capture. No microphone audio is retained."""
+import json
+import math
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+RATE = 48000
+MAX_PROFILE = 65536
+HEADER = re.compile(r'Sens Factor\s*=\s*([+-]?\d+(?:\.\d+)?)\s*dB\s*,\s*SERNO:\s*([0-9]+)', re.I)
+
+
+def parse_profile(text, orientation):
+    if orientation not in (0, 90) or type(orientation) is not int:
+        raise ValueError("Select 0 or 90 degrees")
+    if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_PROFILE:
+        raise ValueError("Calibration file too large")
+    sensitivity = serial = None
+    points = []
+    marked_90 = False
+    for line in text.lstrip("\ufeff").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith('"'):
+            match = HEADER.search(line)
+            if match:
+                if serial is not None:
+                    raise ValueError("Duplicate sensitivity header")
+                sensitivity, serial = float(match[1]), match[2]
+            marked_90 |= "90-degree" in line.lower()
+            continue
+        fields = line.split()
+        if len(fields) != 2:
+            raise ValueError("Expected frequency and correction in dB")
+        f, db = map(float, fields)
+        if not math.isfinite(f) or not math.isfinite(db) or not 0 < f <= 100000 or abs(db) > 60:
+            raise ValueError("Invalid calibration point")
+        if points and f <= points[-1][0]:
+            raise ValueError("Frequencies must increase")
+        points.append([f, db])
+    if len(points) < 10 or len(points) > 5000:
+        raise ValueError("Expected 10–5000 calibration points")
+    if serial is None or not math.isfinite(sensitivity) or abs(sensitivity) > 60:
+        raise ValueError("Missing or invalid miniDSP sensitivity header")
+    if marked_90 and orientation != 90:
+        raise ValueError("This file is marked 90 degrees")
+    return {"serial": serial, "orientation": orientation,
+            "sensitivity_factor_db": sensitivity, "points": points,
+            "marked_90": marked_90}
+
+
+def detect():
+    devices = []
+    for card in Path("/proc/asound").glob("card[0-9]*"):
+        try:
+            if (card/"usbid").read_text().strip().lower() != "2752:0007":
+                continue
+            name = (card/"id").read_text().strip()
+            if not re.fullmatch(r"[A-Za-z0-9_]+", name):
+                continue
+            devices.append({"device": "hw:CARD="+name+",DEV=0", "card":name,
+                            "model":"UMIK-1", "rate":RATE, "format":"S24_3LE", "channels":2})
+        except OSError:
+            continue
+    return devices
+
+
+def unpack_pcm(raw):
+    if len(raw) % 6:
+        raise ValueError("Incomplete stereo PCM frame")
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 2, 3).astype(np.int32)
+    v = b[:,:,0] | (b[:,:,1]<<8) | (b[:,:,2]<<16)
+    return ((v ^ 0x800000)-0x800000).astype(np.float64)/8388608.0
+
+
+def dbfs(v):
+    return round(20*math.log10(max(float(v), 1e-12)), 2)
+
+
+def levels(samples):
+    if not len(samples):
+        raise ValueError("Empty recording")
+    peak = np.max(np.abs(samples),axis=0)
+    rms = np.sqrt(np.mean(samples*samples,axis=0))
+    return [{"peak_dbfs":dbfs(p), "rms_dbfs":dbfs(r),
+             "clipped_samples":int(np.count_nonzero(np.abs(samples[:,i])>=0.999999))}
+            for i,(p,r) in enumerate(zip(peak,rms))]
+
+
+class AcousticLab:
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.active = False
+        self.result = None
+        self.meter = None
+
+    def profiles(self):
+        profiles = []
+        for angle in (0,90):
+            path = self.directory / f"calibration-{angle}.json"
+            if path.exists():
+                try:
+                    profiles.append(json.loads(path.read_text()))
+                except (OSError, ValueError):
+                    continue
+        return profiles
+
+    def import_profile(self, text, orientation):
+        profile = parse_profile(text, orientation)
+        with self.lock:
+            if self.active:
+                raise RuntimeError("Capture in progress")
+            if any(p["serial"] != profile["serial"] for p in self.profiles() if p["orientation"] != orientation):
+                raise ValueError("Calibration profiles belong to different microphones")
+            fd, temp = tempfile.mkstemp(dir=self.directory)
+            try:
+                with os.fdopen(fd,"w") as f:
+                    json.dump(profile,f,allow_nan=False)
+                os.replace(temp,self.directory/f"calibration-{orientation}.json")
+            finally:
+                Path(temp).unlink(missing_ok=True)
+        return profile
+
+    def status(self):
+        with self.lock:
+            return {"devices":detect(), "profiles":self.profiles(), "active":self.active,
+                    "meter":self.meter,"result":self.result}
+
+    def start(self, seconds=10):
+        if type(seconds) is not int or not 1 <= seconds <= 30:
+            raise ValueError("Capture duration must be 1–30 seconds")
+        with self.lock:
+            if self.active:
+                raise RuntimeError("Capture already running")
+            devices = detect()
+            if len(devices)!=1:
+                raise RuntimeError("Connect exactly one supported USB measurement microphone")
+            self.active, self.result, self.meter = True, None, None
+            threading.Thread(target=self.capture,args=(devices[0]["device"],seconds),daemon=True).start()
+
+    def capture(self, device, seconds):
+        # Fixed native format. No browser-controlled command or output path.
+        try:
+            with tempfile.TemporaryFile() as err:
+                p = subprocess.Popen(["arecord","-q","-D",device,"-f","S24_3LE","-r","48000",
+                                      "-c","2","-d",str(seconds),"-t","raw"],
+                                     stdout=subprocess.PIPE,stderr=err)
+                timer = threading.Timer(seconds+5,p.kill)
+                timer.start()
+                chunks = []
+                try:
+                    while True:
+                        raw = p.stdout.read(4800*6)
+                        if not raw:
+                            break
+                        chunks.append(raw)
+                        with self.lock:
+                            self.meter = levels(unpack_pcm(raw))
+                    code = p.wait(timeout=2)
+                finally:
+                    timer.cancel()
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    p.stdout.close()
+                err.seek(0)
+                diagnostics = err.read(4096).decode("utf-8","replace")
+                if code or diagnostics.strip():
+                    raise RuntimeError(diagnostics.strip() or f"arecord exit {code}")
+            samples = unpack_pcm(b"".join(chunks))
+            if len(samples) != seconds*RATE:
+                raise RuntimeError("Unexpected capture length")
+            result = {"state":"completed","seconds":seconds,"frames":len(samples),
+                      "channels":levels(samples),"finished":time.time(),
+                      "units":"dBFS (not calibrated SPL)"}
+        except Exception as exc:
+            result = {"state":"failed","error":str(exc),"finished":time.time()}
+        finally:
+            with self.lock:
+                self.result = result
+                self.active = False
