@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Reference AP packet access policy. Install as root-owned executable."""
 import fcntl
 import json
@@ -36,7 +36,13 @@ def save(d):
 def rules(d):
     macs = ", ".join(sorted(set(d["macs"])))
     elements = f"elements = {{ {macs} }};" if macs else ""
-    forward_drop = 'iifname "wlp2s0" counter drop' if not d["internet"] else ""
+    # Optional forwarding is IPv4 public Internet only, not the home LAN.
+    forward_drop = 'iifname "wlp2s0" counter drop' if not d["internet"] else """
+  iifname "wlp2s0" meta nfproto ipv6 counter drop
+  iifname "wlp2s0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4 } counter drop
+  iifname "wlp2s0" oifname != "enp3s0" counter drop
+"""
+
     return f"""table inet {TABLE} {{
  set approved {{ type ether_addr; {elements} }}
  set discovery {{ type ifname; flags timeout; }}
@@ -54,6 +60,7 @@ def rules(d):
   type filter hook forward priority -10; policy accept;
   iifname "wlp2s0" ether saddr != @approved counter drop
   {forward_drop}
+  oifname "wlp2s0" ct state != {{ established, related }} counter drop
  }}
 }}
 """
@@ -67,7 +74,7 @@ def apply(d):
 def main():
     if os.geteuid() != 0 or len(sys.argv) != 2:
         raise SystemExit("Root and one fixed action required")
-    with open("/run/lock/ows-network-policy.lock", "w") as lock:
+    with open("/run/ows-network-policy.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         execute(sys.argv[1])
 
