@@ -131,6 +131,23 @@ class Engine:
             self.config = config
             return self.status()
 
+    async def balance(self, expected, gains):
+        """Atomically apply attenuation only, against measured configuration."""
+        async with self.lock:
+            if self.task and not self.task.done():
+                raise RuntimeError("Stop playback before balancing")
+            current = self.status()["endpoints"]
+            signature = {ep["client_id"]: [list(ep["channels"]), ep["gain_db"], ep["delay_ms"]] for ep in current}
+            if expected != signature or set(gains) != set(signature):
+                raise ValueError("Endpoint configuration changed; measure again")
+            if any(not ep["connected"] for ep in current):
+                raise RuntimeError("All endpoints must be connected")
+            for cid, gain in gains.items():
+                if type(gain) not in (int,float) or not math.isfinite(gain) or not -30 <= gain <= signature[cid][1]:
+                    raise ValueError("Balance requires attenuation within -30 to 0 dB")
+            self.config = replace(self.config, endpoints=tuple(replace(ep,gain_db=float(gains[ep.match_client_id])) for ep in self.config.endpoints))
+            return self.status()
+
     async def start(self, cycles=2, channel=None, mode="tone", level="legacy"):
         if not isinstance(level,str) or level not in PEAK_LEVELS:
             raise ValueError("Invalid probe level")
@@ -170,7 +187,7 @@ class Engine:
                 await asyncio.gather(self.task, return_exceptions=True)
             return self.status()
 
-    async def play(self, cycles, channel, mode="tone"):
+    async def play(self, cycles, channel, mode="tone", level="legacy"):
         group = self.group
         stream = None
         try:
@@ -293,6 +310,8 @@ async def serve(config_path, socket_path):
                 response = engine.status()
             elif action == "start":
                 response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"), data.get("level","legacy"))
+            elif action == "balance":
+                response = await engine.balance(data.get("expected"), data.get("gains"))
             elif action == "settings":
                 response = await engine.settings(data.get("values"))
             elif action == "stop":
