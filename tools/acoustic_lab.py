@@ -102,6 +102,11 @@ class AcousticLab:
         self.active = False
         self.result = None
         self.meter = None
+        self.mode = None
+        self.stop_event = threading.Event()
+        self.process = None
+        self.meter_time = None
+        self.hold = None
 
     def profiles(self):
         profiles = []
@@ -133,7 +138,8 @@ class AcousticLab:
     def status(self):
         with self.lock:
             return {"devices":detect(), "profiles":self.profiles(), "active":self.active,
-                    "meter":self.meter,"result":self.result}
+                    "meter":self.meter,"result":self.result,"mode":self.mode,
+                    "meter_time":self.meter_time}
 
     def start(self, seconds=10):
         if type(seconds) is not int or not 1 <= seconds <= 30:
@@ -145,6 +151,9 @@ class AcousticLab:
             if len(devices)!=1:
                 raise RuntimeError("Connect exactly one supported USB measurement microphone")
             self.active, self.result, self.meter = True, None, None
+            self.mode = "capture"
+            self.hold = None
+            self.meter_time = None
             threading.Thread(target=self.capture,args=(devices[0]["device"],seconds),daemon=True).start()
 
     def capture(self, device, seconds):
@@ -164,7 +173,7 @@ class AcousticLab:
                             break
                         chunks.append(raw)
                         with self.lock:
-                            self.meter = levels(unpack_pcm(raw))
+                            self.update_meter(raw)
                     code = p.wait(timeout=2)
                 finally:
                     timer.cancel()
@@ -188,3 +197,84 @@ class AcousticLab:
             with self.lock:
                 self.result = result
                 self.active = False
+                self.mode = None
+
+    def update_meter(self, raw):
+        reading = levels(unpack_pcm(raw))
+        now = time.monotonic()
+        if self.hold is None:
+            self.hold = [(m["peak_dbfs"],now) for m in reading]
+        for i,m in enumerate(reading):
+            old, stamp = self.hold[i]
+            if m["peak_dbfs"] >= old or now-stamp >= 1.5:
+                self.hold[i] = (m["peak_dbfs"],now)
+            m["hold_dbfs"] = self.hold[i][0]
+        self.meter = reading
+        self.meter_time = time.time()
+
+    def meter_status(self):
+        with self.lock:
+            return {"active":self.active,"mode":self.mode,"meter":self.meter,
+                    "meter_time":self.meter_time,"result":self.result}
+
+    def start_monitor(self):
+        with self.lock:
+            if self.active:
+                raise RuntimeError("Capture already running")
+            devices = detect()
+            if len(devices)!=1:
+                raise RuntimeError("Connect exactly one supported USB measurement microphone")
+            self.active, self.mode, self.meter = True, "monitor", None
+            self.hold = self.meter_time = None
+            self.stop_event.clear()
+            threading.Thread(target=self.monitor_capture,args=(devices[0]["device"],),daemon=True).start()
+
+    def stop_monitor(self):
+        with self.lock:
+            if self.mode != "monitor":
+                return
+            self.stop_event.set()
+            if self.process is not None and self.process.poll() is None:
+                self.process.terminate()
+
+    def monitor_capture(self, device):
+        # Hard five-minute limit even if the browser disappears.
+        error = None
+        try:
+            with tempfile.TemporaryFile() as err:
+                p = subprocess.Popen(["arecord","-q","-D",device,"-f","S24_3LE",
+                     "-r","48000","-c","2","-d","300","-t","raw"],
+                     stdout=subprocess.PIPE,stderr=err)
+                with self.lock:
+                    self.process = p
+                    if self.stop_event.is_set():
+                        p.terminate()
+                timer = threading.Timer(305,p.kill)
+                timer.start()
+                try:
+                    while not self.stop_event.is_set():
+                        raw = p.stdout.read(4800*6)
+                        if not raw:
+                            break
+                        with self.lock:
+                            self.update_meter(raw)
+                    code = p.wait(timeout=3)
+                    err.seek(0)
+                    diagnostic = err.read(4096).decode("utf-8","replace").strip()
+                    if not self.stop_event.is_set() and (code or diagnostic):
+                        raise RuntimeError(diagnostic or f"arecord exit {code}")
+                finally:
+                    timer.cancel()
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    p.stdout.close()
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            with self.lock:
+                self.process = None
+                self.active = False
+                self.mode = None
+                if error:
+                    self.result = {"state":"failed","error":error,"finished":time.time()}
