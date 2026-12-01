@@ -45,7 +45,7 @@ def analyse(samples, cycles, mic_channel):
             lo = max(0,expected-radius)
             hi = min(len(signal),expected+radius+len(x))
             row = {"cycle":cycle+1,"channel":NAMES[channel],"sample":None,
-                   "correlation":None,"relative_ms":None}
+                   "correlation":None,"relative_ms":None,"probe_rms_dbfs":None,"probe_peak_dbfs":None}
             if hi-lo >= len(x):
                 c = correlate(signal[lo:hi],x)
                 k = int(np.argmax(c))
@@ -53,6 +53,9 @@ def analyse(samples, cycles, mic_channel):
                 row["correlation"] = round(score,4)
                 if score >= .15 and k not in (0,len(c)-1):
                     row["sample"] = lo+k
+                    window = signal[lo+k:lo+k+len(x)]
+                    row["probe_rms_dbfs"] = round(float(20*np.log10(max(np.sqrt(np.mean(window*window)),1e-12))),2)
+                    row["probe_peak_dbfs"] = round(float(20*np.log10(max(np.max(np.abs(window)),1e-12))),2)
             observations.append(row)
     for cycle in range(1,cycles+1):
         rows = [r for r in observations if r["cycle"]==cycle]
@@ -64,7 +67,8 @@ def analyse(samples, cycles, mic_channel):
     for channel in CHANNELS:
         rows = [r for r in observations if r["channel"]==NAMES[channel]]
         values = [r["relative_ms"] for r in rows if r["relative_ms"] is not None]
-        summary.append({"channel":NAMES[channel],"valid":len(values),"expected":cycles,
+        rms = [r["probe_rms_dbfs"] for r in rows if r["probe_rms_dbfs"] is not None]
+        summary.append({"probe_rms_dbfs":round(float(np.median(rms)),2) if rms else None,"channel":NAMES[channel],"valid":len(values),"expected":cycles,
             "median_ms":round(float(np.median(values)),4) if values else None,
             "jitter_ms":round(float(np.std(values,ddof=1)),4) if len(values)>1 else None,
             "range_ms":round(max(values)-min(values),4) if values else None})
@@ -166,8 +170,23 @@ class SyncLab:
             if after["started"]!=owned or after["active"] or (after.get("result") or {}).get("state")!="completed":
                 raise RuntimeError("Engine did not complete the matching playback")
             prior = {ep["client_id"]:ep for ep in before["endpoints"]}
-            if any(ep["disconnects"]!=prior[ep["client_id"]]["disconnects"] or ep["connects"]!=prior[ep["client_id"]]["connects"] for ep in after["endpoints"]):
-                raise RuntimeError("Endpoint connection changed during measurement")
+            finished = after["result"]["finished"]
+            changes = []
+            for ep in after["endpoints"]:
+                old = prior[ep["client_id"]]
+                dc = ep["disconnects"]-old["disconnects"]
+                cc = ep["connects"]-old["connects"]
+                if dc or cc:
+                    post = (dc in (0,1) and cc in (0,1)
+                            and (not dc or (ep.get("last_disconnected") or 0)>finished)
+                            and (not cc or (ep.get("last_connected") or 0)>finished))
+                    changes.append({"player":ep["player"],"disconnects":dc,"connects":cc,
+                                    "post_playback":post})
+            result["connection_changes"] = changes
+            if any(not c["post_playback"] for c in changes):
+                raise RuntimeError("Endpoint connection changed during playback")
+            if changes:
+                result["warning"] = "Endpoint connection changes after playback; inspect stream shutdown"
             self.stage = "analysing"
             samples = unpack_pcm(b"".join(chunks))
             result["background_dbfs"] = levels(samples[:RATE])[mic_channel]["rms_dbfs"]
@@ -217,7 +236,7 @@ class SyncLab:
     def csv(self, run_id):
         data = self.read(run_id)
         out = io.StringIO()
-        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms"])
+        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms","probe_rms_dbfs","probe_peak_dbfs"])
         writer.writeheader()
         writer.writerows(data.get("observations",[]))
         return out.getvalue()
