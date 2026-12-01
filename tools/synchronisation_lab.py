@@ -1,0 +1,223 @@
+"""Experimental relative timing using repeated matched-filter probes."""
+import csv
+import io
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+from opensurround.sync_signal import RATE, CHANNELS, NAMES, SLOT, CYCLE, VERSION, probe
+from acoustic_lab import detect, unpack_pcm, levels
+from engine_client import engine_request
+
+def correlate(signal, template):
+    n = len(signal)+len(template)-1
+    fft_size = 1 << (n-1).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(signal,fft_size)*np.conj(np.fft.rfft(template,fft_size)),fft_size)
+    count = len(signal)-len(template)+1
+    energy = np.concatenate(([0.],np.cumsum(signal*signal)))
+    window_energy = np.maximum(energy[len(template):]-energy[:-len(template)],1e-20)
+    return np.abs(corr[:count])/np.sqrt(window_energy*np.sum(template*template))
+
+def analyse(samples, cycles, mic_channel):
+    signal = samples[:,mic_channel].astype(float)
+    if np.max(np.abs(signal)) >= .999999:
+        raise ValueError("Microphone clipped; lower playback level")
+    # Normalize each matched-filter window. Anchor the first FL probe in
+    # a bounded initial window; later cycles cannot be mistaken for cycle 1.
+    anchor_signal = signal[:6*RATE]
+    template = probe(0).astype(float)/32768
+    scores = correlate(anchor_signal,template)
+    anchor = int(np.argmax(scores))
+    if scores[anchor] < .15:
+        raise ValueError("FL reference not detected with sufficient correlation")
+    observations = []
+    radius = int(.35*RATE)
+    for cycle in range(cycles):
+        for slot, channel in enumerate(CHANNELS):
+            expected = anchor + cycle*CYCLE + slot*SLOT
+            x = probe(channel).astype(float)/32768
+            lo = max(0,expected-radius)
+            hi = min(len(signal),expected+radius+len(x))
+            row = {"cycle":cycle+1,"channel":NAMES[channel],"sample":None,
+                   "correlation":None,"relative_ms":None}
+            if hi-lo >= len(x):
+                c = correlate(signal[lo:hi],x)
+                k = int(np.argmax(c))
+                score = float(c[k])
+                row["correlation"] = round(score,4)
+                if score >= .15 and k not in (0,len(c)-1):
+                    row["sample"] = lo+k
+            observations.append(row)
+    for cycle in range(1,cycles+1):
+        rows = [r for r in observations if r["cycle"]==cycle]
+        ref = rows[0]["sample"]
+        for slot,row in enumerate(rows):
+            if ref is not None and row["sample"] is not None:
+                row["relative_ms"] = round((row["sample"]-ref-slot*SLOT)*1000/RATE,4)
+    summary = []
+    for channel in CHANNELS:
+        rows = [r for r in observations if r["channel"]==NAMES[channel]]
+        values = [r["relative_ms"] for r in rows if r["relative_ms"] is not None]
+        summary.append({"channel":NAMES[channel],"valid":len(values),"expected":cycles,
+            "median_ms":round(float(np.median(values)),4) if values else None,
+            "jitter_ms":round(float(np.std(values,ddof=1)),4) if len(values)>1 else None,
+            "range_ms":round(max(values)-min(values),4) if values else None})
+    return {"observations":observations,"summary":summary,
+            "complete":all(r["valid"]==cycles for r in summary),
+            "reference":"FL within each cycle",
+            "method":"strongest normalized correlation; not guaranteed direct arrival"}
+
+class SyncLab:
+    def __init__(self, acoustic, socket, directory):
+        self.acoustic = acoustic
+        self.socket = socket
+        self.directory = Path(directory)
+        self.directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        self.lock = threading.RLock()
+        self.active = False
+        self.stage = "idle"
+        self.result = None
+        self.cancel = threading.Event()
+
+    def status(self):
+        with self.lock:
+            history = sorted(self.directory.glob("*.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:20]
+            return {"active":self.active,"stage":self.stage,"result":self.result,
+                    "history":[p.stem for p in history]}
+
+    def start(self, cycles, mic_channel):
+        if type(cycles) is not int or not 2 <= cycles <= 5:
+            raise ValueError("Choose 2–5 cycles")
+        if type(mic_channel) is not int or mic_channel not in (0,1):
+            raise ValueError("Choose microphone capture channel 1 or 2")
+        with self.lock, self.acoustic.lock:
+            if self.active or self.acoustic.active:
+                raise RuntimeError("Stop existing acoustic capture first")
+            devices = detect()
+            if len(devices)!=1:
+                raise RuntimeError("Connect one supported microphone")
+            engine = engine_request(self.socket)
+            if engine.get("active"):
+                raise RuntimeError("Stop playback first")
+            mapped = [ch for ep in engine["endpoints"] if ep["connected"] for ch in ep["channels"]]
+            if any(mapped.count(ch)!=1 for ch in CHANNELS):
+                raise RuntimeError("All seven non-LFE channels must be uniquely routed and online")
+            self.active = self.acoustic.active = True
+            self.acoustic.mode = "sync"
+            self.acoustic.meter = self.acoustic.hold = None
+            self.cancel.clear()
+            self.stage = "preparing"
+            self.result = None
+            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine),daemon=True).start()
+
+    def stop(self):
+        self.cancel.set()
+
+    def run(self, device, cycles, mic_channel, before):
+        run_id = uuid4().hex
+        result = {"id":run_id,"started":time.time(),"cycles":cycles,"mic_channel":mic_channel+1,
+                  "probe_version":VERSION,"rate":RATE,"engine_before":before,
+                  "state":"failed"}
+        owned = None
+        p = None
+        timer = None
+        try:
+            duration = cycles*7+12
+            with tempfile.TemporaryFile() as err:
+                p = subprocess.Popen(["arecord","-q","-D",device,"-f","S24_3LE","-r","48000",
+                    "-c","2","-d",str(duration),"-t","raw"],stdout=subprocess.PIPE,stderr=err)
+                timer = threading.Timer(duration+5,p.kill)
+                timer.start()
+                chunks = []
+                frames = 0
+                self.stage = "recording background"
+                while True:
+                    if self.cancel.is_set():
+                        raise RuntimeError("Measurement cancelled")
+                    raw = p.stdout.read(4800*6)
+                    if not raw:
+                        break
+                    chunks.append(raw)
+                    frames += len(raw)//6
+                    with self.acoustic.lock:
+                        self.acoustic.update_meter(raw)
+                    if owned is None and frames >= RATE:
+                        response = engine_request(self.socket,"start",cycles=cycles,mode="sync")
+                        owned = response["started"]
+                        if response.get("test",{}).get("mode")!="sync":
+                            raise RuntimeError("Engine update required")
+                        result["engine_start"] = response
+                        self.stage = "recording probes"
+                code = p.wait(timeout=3)
+                err.seek(0)
+                diagnostic = err.read(4096).decode("utf-8","replace").strip()
+                if code or diagnostic:
+                    raise RuntimeError(diagnostic or f"arecord exit {code}")
+            if frames != duration*RATE or owned is None:
+                raise RuntimeError("Incomplete recording")
+            after = engine_request(self.socket)
+            result["engine_after"] = after
+            if after["started"]!=owned or after["active"] or (after.get("result") or {}).get("state")!="completed":
+                raise RuntimeError("Engine did not complete the matching playback")
+            prior = {ep["client_id"]:ep for ep in before["endpoints"]}
+            if any(ep["disconnects"]!=prior[ep["client_id"]]["disconnects"] or ep["connects"]!=prior[ep["client_id"]]["connects"] for ep in after["endpoints"]):
+                raise RuntimeError("Endpoint connection changed during measurement")
+            self.stage = "analysing"
+            samples = unpack_pcm(b"".join(chunks))
+            result["background_dbfs"] = levels(samples[:RATE])[mic_channel]["rms_dbfs"]
+            result.update(analyse(samples,cycles,mic_channel))
+            result["state"] = "completed" if result["complete"] else "incomplete"
+        except Exception as exc:
+            result["error"] = str(exc)
+            if self.cancel.is_set():
+                result["state"] = "cancelled"
+        finally:
+            if timer:
+                timer.cancel()
+            if p is not None:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                p.stdout.close()
+            if owned is not None:
+                try:
+                    current = engine_request(self.socket)
+                    if current["started"]==owned and current["active"]:
+                        engine_request(self.socket,"stop")
+                except Exception:
+                    result["cleanup_warning"] = "Could not verify playback stopped"
+            result["finished"] = time.time()
+            try:
+                fd,tmp = tempfile.mkstemp(dir=self.directory)
+                try:
+                    with os.fdopen(fd,"w") as f:
+                        json.dump(result,f,allow_nan=False)
+                    os.replace(tmp,self.directory/(run_id+".json"))
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
+            except Exception as exc:
+                result["storage_error"] = str(exc)
+            with self.lock, self.acoustic.lock:
+                self.result = result
+                self.active = self.acoustic.active = False
+                self.acoustic.mode = None
+                self.stage = "idle"
+
+    def read(self, run_id):
+        if len(run_id)!=32 or any(c not in "0123456789abcdef" for c in run_id):
+            raise ValueError("Invalid run ID")
+        return json.loads((self.directory/(run_id+".json")).read_text())
+
+    def csv(self, run_id):
+        data = self.read(run_id)
+        out = io.StringIO()
+        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms"])
+        writer.writeheader()
+        writer.writerows(data.get("observations",[]))
+        return out.getvalue()
