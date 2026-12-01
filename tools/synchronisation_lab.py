@@ -48,7 +48,7 @@ def analyse(samples, cycles, mic_channel):
             lo = max(0,expected-radius)
             hi = min(len(signal),expected+radius+len(x))
             row = {"cycle":cycle+1,"channel":NAMES[channel],"sample":None,
-                   "correlation":None,"relative_ms":None,"probe_rms_dbfs":None,"probe_peak_dbfs":None,"estimated_snr_db":None,"peak_margin_db":None,"quality": "missing"}
+                   "correlation":None,"relative_ms":None,"probe_rms_dbfs":None,"probe_peak_dbfs":None,"estimated_snr_db":None,"signal_rms_dbfs":None,"peak_margin_db":None,"quality": "missing"}
             if hi-lo >= len(x):
                 c = correlate(signal[lo:hi],x)
                 k = int(np.argmax(c))
@@ -66,6 +66,7 @@ def analyse(samples, cycles, mic_channel):
                     row["probe_peak_dbfs"] = round(float(20*np.log10(max(np.max(np.abs(window)),1e-12))),2)
                     power = float(np.mean(window**2)) - background_power
                     snr = 10*np.log10(power/background_power) if power > 0 else None
+                    row["signal_rms_dbfs"] = round(float(10*np.log10(power)),2) if power > 0 else None
                     row["estimated_snr_db"] = round(float(snr),2) if snr is not None else None
                     row["quality"] = "good" if score >= .25 and margin >= 3 and snr is not None and snr >= 6 else "low_confidence"
             observations.append(row)
@@ -121,7 +122,11 @@ class SyncLab:
             return {"active":self.active,"stage":self.stage,"result":self.result,
                     "history":[p.stem for p in history]}
 
-    def start(self, cycles, mic_channel, level="legacy"):
+    def start(self, cycles, mic_channel, level="legacy", purpose="timing"):
+        if purpose not in ("timing","level"):
+            raise ValueError("Invalid measurement purpose")
+        if purpose == "level":
+            cycles = 3
         if not isinstance(level,str) or level not in PEAK_LEVELS:
             raise ValueError("Invalid probe level")
         if type(cycles) is not int or not 2 <= cycles <= MAX_CYCLES:
@@ -146,15 +151,15 @@ class SyncLab:
             self.cancel.clear()
             self.stage = "preparing"
             self.result = None
-            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine,level),daemon=True).start()
+            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine,level,purpose),daemon=True).start()
 
     def stop(self):
         self.cancel.set()
 
-    def run(self, device, cycles, mic_channel, before, level):
+    def run(self, device, cycles, mic_channel, before, level, purpose):
         run_id = uuid4().hex
         result = {"id":run_id,"started":time.time(),"cycles":cycles,"mic_channel":mic_channel+1,
-                  "analysis_version":2,"probe_level":level,"probe_peak_dbfs":round(20*np.log10(PEAK_LEVELS[level]/32767),2),"probe_version":VERSION,"rate":RATE,"engine_before":before,
+                  "analysis_version":3,"purpose":purpose,"probe_level":level,"probe_peak_dbfs":round(20*np.log10(PEAK_LEVELS[level]/32767),2),"probe_version":VERSION,"rate":RATE,"engine_before":before,
                   "state":"failed"}
         owned = None
         p = None
@@ -223,6 +228,8 @@ class SyncLab:
             result["background_dbfs"] = round(float(20*np.log10(max(np.sqrt(np.mean(samples[:RATE]**2)),1e-12))),2)
             result.update(analyse(samples,cycles,mic_channel))
             result["state"] = "completed" if result["complete"] else "incomplete"
+            if purpose == "level":
+                result["balance"] = level_balance(result)
         except Exception as exc:
             result["error"] = str(exc)
             if self.cancel.is_set():
@@ -259,6 +266,19 @@ class SyncLab:
                 self.acoustic.mode = None
                 self.stage = "idle"
 
+    def apply_balance(self, run_id):
+        with self.lock:
+            if self.active or self.acoustic.active:
+                raise RuntimeError("Stop measurements first")
+            result = self.read(run_id)
+            if result.get("purpose")!="level" or result.get("state")!="completed" or not result.get("balance",{}).get("eligible"):
+                raise ValueError("No reliable level calibration available")
+            if time.time()-result["finished"]>600:
+                raise ValueError("Level calibration expired; measure again")
+            expected = {ep["client_id"]:[ep["channels"],ep["gain_db"],ep["delay_ms"]] for ep in result["engine_start"]["endpoints"]}
+            gains = {ep["client_id"]:ep["gain_db"] for ep in result["balance"]["endpoints"]}
+            return engine_request(self.socket,"balance",expected=expected,gains=gains)
+
     def read(self, run_id):
         if len(run_id)!=32 or any(c not in "0123456789abcdef" for c in run_id):
             raise ValueError("Invalid run ID")
@@ -267,7 +287,35 @@ class SyncLab:
     def csv(self, run_id):
         data = self.read(run_id)
         out = io.StringIO()
-        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms","probe_rms_dbfs","probe_peak_dbfs","estimated_snr_db","peak_margin_db","quality"])
+        writer = csv.DictWriter(out,fieldnames=["cycle","channel","sample","correlation","relative_ms","probe_rms_dbfs","probe_peak_dbfs","signal_rms_dbfs","estimated_snr_db","peak_margin_db","quality"])
         writer.writeheader()
         writer.writerows(data.get("observations",[]))
         return out.getvalue()
+
+def level_balance(result):
+    """Match median noise-subtracted probe levels by attenuation only."""
+    rows = result["observations"]
+    endpoints = result["engine_start"]["endpoints"]
+    proposed = []
+    for ep in endpoints:
+        names = [NAMES[ch] for ch in ep["channels"] if ch in CHANNELS]
+        channel_levels = []
+        for name in names:
+            values = [r["signal_rms_dbfs"] for r in rows if r["channel"]==name
+                      and r.get("signal_rms_dbfs") is not None
+                      and r.get("quality")=="good"
+                      and (r.get("estimated_snr_db") or 0)>=10]
+            if len(values)<3 or max(values)-min(values)>3:
+                return {"eligible":False,"reason":f"{name}: require three reliable probes (SNR >= 10 dB, spread <= 3 dB)"}
+            channel_levels.append(float(np.median(values)))
+        if not channel_levels:
+            return {"eligible":False,"reason":"Endpoint has no supported non-LFE channel"}
+        proposed.append({"client_id":ep["client_id"],"player":ep["player"],"channels":names,
+                         "channel_levels_dbfs":channel_levels,"level_dbfs":round(float(np.mean(channel_levels)),2),
+                         "old_gain_db":ep["gain_db"]})
+    target = min(row["level_dbfs"] for row in proposed)
+    for row in proposed:
+        row["gain_db"] = round(row["old_gain_db"]+target-row["level_dbfs"],2)
+        if row["gain_db"] < -30:
+            return {"eligible":False,"reason":"Required attenuation exceeds 30 dB","endpoints":proposed}
+    return {"eligible":True,"target_dbfs":target,"endpoints":proposed}
