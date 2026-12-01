@@ -14,12 +14,14 @@ def run(*args):
     try:
         return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=3), None
     except (OSError, subprocess.SubprocessError) as exc:
-        return "", str(exc)
+        return "", str(exc) + (": " + str(exc.output).strip() if getattr(exc, "output", None) else "")
 
 def snapshot(config, log, interface):
     port = config["server"]["port"]
     tcp, tcp_error = run("ss", "-tnH", "state", "established", f"( sport = :{port} )")
     wifi, wifi_error = run("iw", "dev", interface, "station", "dump")
+    if wifi_error:
+        wifi, wifi_error = run("sudo", "-n", "iw", "dev", interface, "station", "dump")
     neighbors, _ = run("ip", "neigh", "show", "dev", interface)
     mac_to_ip = {}
     for line in neighbors.splitlines():
