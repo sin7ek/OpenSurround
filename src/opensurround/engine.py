@@ -17,7 +17,7 @@ import numpy as np
 from aiosendspin.server import AudioFormat
 
 from .config import load_config
-from .sync_signal import sync_pcm, CHANNELS
+from .sync_signal import sync_pcm, CHANNELS, PEAK_LEVELS, MAX_CYCLES
 from .routing import gain_int16, split_int16_interleaved
 from .server import create_server, _approve_encrypted_client, _make_feeder
 
@@ -131,10 +131,12 @@ class Engine:
             self.config = config
             return self.status()
 
-    async def start(self, cycles=2, channel=None, mode="tone"):
+    async def start(self, cycles=2, channel=None, mode="tone", level="legacy"):
+        if not isinstance(level,str) or level not in PEAK_LEVELS:
+            raise ValueError("Invalid probe level")
         if mode not in ("tone", "sync"):
             raise ValueError("Invalid test mode")
-        if mode == "sync" and (type(cycles) is not int or not 2 <= cycles <= 5 or channel is not None):
+        if mode == "sync" and (type(cycles) is not int or not 2 <= cycles <= MAX_CYCLES or channel is not None):
             raise ValueError("Invalid synchronization test")
         if type(cycles) is not int or not 1 <= cycles <= 20:
             raise ValueError("Cycles must be 1–20")
@@ -157,8 +159,8 @@ class Engine:
                     raise RuntimeError("Synchronization requires all seven uniquely routed non-LFE channels online")
             self.started = time.time()
             self.result = None
-            self.test = {"cycles": cycles, "channel": channel, "mode":mode}
-            self.task = asyncio.create_task(self.play(cycles, channel, mode))
+            self.test = {"cycles": cycles, "channel": channel, "mode":mode, "level":level}
+            self.task = asyncio.create_task(self.play(cycles, channel, mode, level))
             return self.status()
 
     async def stop(self):
@@ -191,7 +193,7 @@ class Engine:
             pace = None
             count = 0
             next_reconcile = 0.0
-            generator = sync_pcm(cycles, chunk_frames) if mode == "sync" else test_pcm(cycles, channel, chunk_frames)
+            generator = sync_pcm(cycles, chunk_frames, level) if mode == "sync" else test_pcm(cycles, channel, chunk_frames)
             for raw in generator:
                 if loop.time() >= next_reconcile:
                     await self.reconcile()
@@ -290,7 +292,7 @@ async def serve(config_path, socket_path):
             if action == "status":
                 response = engine.status()
             elif action == "start":
-                response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"))
+                response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"), data.get("level","legacy"))
             elif action == "settings":
                 response = await engine.settings(data.get("values"))
             elif action == "stop":
