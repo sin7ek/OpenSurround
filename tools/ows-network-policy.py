@@ -13,7 +13,7 @@ STATE = Path("/etc/opensurround/network.json")
 NFT = "/usr/sbin/nft"
 TABLE = "ows_access"
 MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
-DEFAULT = ["ba:e2:77:53:92:df", "d6:72:7b:e4:88:20", "c0:ee:fb:58:4e:1e", "04:b1:67:1f:8a:84"]
+
 
 def nft(*args, data=None, check=True):
     return subprocess.run([NFT, *args], input=data, text=True, capture_output=True, check=check, timeout=10)
@@ -37,7 +37,7 @@ def rules(d):
     macs = ", ".join(sorted(set(d["macs"])))
     elements = f"elements = {{ {macs} }};" if macs else ""
     # Optional forwarding is IPv4 public Internet only, not the home LAN.
-    forward_drop = 'iifname "wlp2s0" counter drop' if not d["internet"] else """
+    forward_drop = 'iifname "wlp2s0" counter drop\n  oifname "wlp2s0" counter drop' if not d["internet"] else """
   iifname "wlp2s0" meta nfproto ipv6 counter drop
   iifname "wlp2s0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4 } counter drop
   iifname "wlp2s0" oifname != "enp3s0" counter drop
@@ -81,7 +81,10 @@ def main():
 def execute(action):
     if action == "init":
         if not STATE.exists():
-            save({"macs": DEFAULT, "internet": False})
+            macs = sys.stdin.read(4096).strip().lower().split()
+            if not macs or len(macs) > 64 or not all(MAC.fullmatch(m) for m in macs):
+                raise ValueError("Initial MAC list must contain 1–64 valid MAC addresses")
+            save({"macs": sorted(set(macs)), "internet": False})
         apply(load())
     elif action == "apply":
         apply(load())
@@ -107,6 +110,8 @@ def execute(action):
                 raise ValueError("Invalid MAC")
             if action == "approve":
                 d["macs"] = sorted(set(d["macs"]) | {mac})
+                if len(d["macs"]) > 64:
+                    raise ValueError("Registry supports at most 64 MAC addresses")
             else:
                 d["macs"] = [m for m in d["macs"] if m != mac]
         else:
