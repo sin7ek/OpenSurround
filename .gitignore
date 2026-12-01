@@ -6,3 +6,6 @@ dist/
 build/
 .opensurround/
 .pytest_cache/
+
+dashboard-runs/
+configs/8ch-local.toml
