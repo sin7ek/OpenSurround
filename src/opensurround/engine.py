@@ -8,6 +8,8 @@ import logging
 import os
 import signal
 import time
+import math
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -89,10 +91,44 @@ class Engine:
                          "player": client.name if client else self.names.get(cid, ep.match_name),
                          "connected": client is not None,
                          "in_group": bool(client and self.group and client in self.group.clients),
-                         "channels": ep.source_channels, **self.stats[cid]})
+                         "channels": ep.source_channels, "gain_db":ep.gain_db,
+                         "delay_ms":ep.delay_ms, **self.stats[cid]})
         return {"available": True, "active": active, "test": self.test,
                 "started": self.started, "result": self.result,
-                "endpoints": rows, "connected_count": len(clients)}
+                "endpoints": rows, "connected_count": len(clients),
+                "buffer_lead_ms": self.config.buffer_lead_ms, "chunk_ms": self.config.chunk_ms}
+
+    async def settings(self, values):
+        """Apply validated session-only calibration between playback tests."""
+        async with self.lock:
+            if self.task and not self.task.done():
+                raise RuntimeError("Stop audio before changing settings")
+            if not isinstance(values, dict):
+                raise ValueError("Expected settings object")
+            if set(values)-{"endpoint","gain_db","delay_ms","buffer_lead_ms"}:
+                raise ValueError("Unknown settings")
+            config = self.config
+            if "buffer_lead_ms" in values:
+                lead = values["buffer_lead_ms"]
+                if type(lead) is not int or not 100 <= lead <= 3000:
+                    raise ValueError("Preroll must be 100–3000 ms")
+                config = replace(config, buffer_lead_ms=lead)
+            if "endpoint" in values:
+                cid = values["endpoint"]
+                if cid not in self.channels:
+                    raise ValueError("Unknown endpoint")
+                gain, delay = values.get("gain_db"), values.get("delay_ms")
+                if type(gain) not in (int,float) or not math.isfinite(gain) or not -30 <= gain <= 0:
+                    raise ValueError("Gain must be -30 to 0 dB")
+                if type(delay) not in (int,float) or not math.isfinite(delay) or not 0 <= delay <= 200:
+                    raise ValueError("Delay must be 0–200 ms")
+                config = replace(config, endpoints=tuple(
+                    replace(ep,gain_db=float(gain),delay_ms=float(delay)) if ep.match_client_id==cid else ep
+                    for ep in config.endpoints))
+            elif "gain_db" in values or "delay_ms" in values:
+                raise ValueError("Select endpoint")
+            self.config = config
+            return self.status()
 
     async def start(self, cycles=2, channel=None):
         if type(cycles) is not int or not 1 <= cycles <= 20:
@@ -243,6 +279,8 @@ async def serve(config_path, socket_path):
                 response = engine.status()
             elif action == "start":
                 response = await engine.start(data.get("cycles", 2), data.get("channel"))
+            elif action == "settings":
+                response = await engine.settings(data.get("values"))
             elif action == "stop":
                 response = await engine.stop()
             else:
