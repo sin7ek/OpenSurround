@@ -17,6 +17,7 @@ import numpy as np
 from aiosendspin.server import AudioFormat
 
 from .config import load_config
+from .sync_signal import sync_pcm, CHANNELS
 from .routing import gain_int16, split_int16_interleaved
 from .server import create_server, _approve_encrypted_client, _make_feeder
 
@@ -130,7 +131,11 @@ class Engine:
             self.config = config
             return self.status()
 
-    async def start(self, cycles=2, channel=None):
+    async def start(self, cycles=2, channel=None, mode="tone"):
+        if mode not in ("tone", "sync"):
+            raise ValueError("Invalid test mode")
+        if mode == "sync" and (type(cycles) is not int or not 2 <= cycles <= 5 or channel is not None):
+            raise ValueError("Invalid synchronization test")
         if type(cycles) is not int or not 1 <= cycles <= 20:
             raise ValueError("Cycles must be 1–20")
         if channel is not None and (type(channel) is not int or not 0 <= channel < 8):
@@ -146,10 +151,14 @@ class Engine:
                 for ep in self.config.endpoints
             ):
                 raise RuntimeError("Selected speaker endpoint is offline")
+            if mode == "sync":
+                available = [ch for ep in self.config.endpoints if ep.match_client_id in self.connected() for ch in ep.source_channels]
+                if any(available.count(ch) != 1 for ch in CHANNELS):
+                    raise RuntimeError("Synchronization requires all seven uniquely routed non-LFE channels online")
             self.started = time.time()
             self.result = None
-            self.test = {"cycles": cycles, "channel": channel}
-            self.task = asyncio.create_task(self.play(cycles, channel))
+            self.test = {"cycles": cycles, "channel": channel, "mode":mode}
+            self.task = asyncio.create_task(self.play(cycles, channel, mode))
             return self.status()
 
     async def stop(self):
@@ -159,7 +168,7 @@ class Engine:
                 await asyncio.gather(self.task, return_exceptions=True)
             return self.status()
 
-    async def play(self, cycles, channel):
+    async def play(self, cycles, channel, mode="tone"):
         group = self.group
         stream = None
         try:
@@ -182,9 +191,12 @@ class Engine:
             pace = None
             count = 0
             next_reconcile = 0.0
-            for raw in test_pcm(cycles, channel, chunk_frames):
+            generator = sync_pcm(cycles, chunk_frames) if mode == "sync" else test_pcm(cycles, channel, chunk_frames)
+            for raw in generator:
                 if loop.time() >= next_reconcile:
                     await self.reconcile()
+                    if mode == "sync" and any(ep.match_client_id not in self.connected() for ep in self.config.endpoints if any(ch in CHANNELS for ch in ep.source_channels)):
+                        raise RuntimeError("Endpoint disconnected during synchronization")
                     next_reconcile = loop.time() + 0.25
                 if stream.is_stopped or not group.clients:
                     raise RuntimeError("Playback group ended")
@@ -278,7 +290,7 @@ async def serve(config_path, socket_path):
             if action == "status":
                 response = engine.status()
             elif action == "start":
-                response = await engine.start(data.get("cycles", 2), data.get("channel"))
+                response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"))
             elif action == "settings":
                 response = await engine.settings(data.get("values"))
             elif action == "stop":
