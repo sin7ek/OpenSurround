@@ -17,7 +17,7 @@ import numpy as np
 from aiosendspin.server import AudioFormat
 
 from .config import load_config
-from .sync_signal import sync_pcm, CHANNELS, PEAK_LEVELS, MAX_CYCLES
+from .sync_signal import sync_pcm, level_pcm, CHANNELS, PEAK_LEVELS, MAX_CYCLES
 from .routing import gain_int16, split_int16_interleaved
 from .server import create_server, _approve_encrypted_client, _make_feeder
 
@@ -151,10 +151,12 @@ class Engine:
     async def start(self, cycles=2, channel=None, mode="tone", level="legacy"):
         if not isinstance(level,str) or level not in PEAK_LEVELS:
             raise ValueError("Invalid probe level")
-        if mode not in ("tone", "sync"):
+        if mode not in ("tone", "sync", "level"):
             raise ValueError("Invalid test mode")
-        if mode == "sync" and (type(cycles) is not int or not 2 <= cycles <= MAX_CYCLES or channel is not None):
+        if mode in ("sync","level") and (type(cycles) is not int or not 2 <= cycles <= MAX_CYCLES or channel is not None):
             raise ValueError("Invalid synchronization test")
+        if mode == "level" and cycles != 3:
+            raise ValueError("Level calibration requires three cycles")
         if type(cycles) is not int or not 1 <= cycles <= 20:
             raise ValueError("Cycles must be 1–20")
         if channel is not None and (type(channel) is not int or not 0 <= channel < 8):
@@ -170,7 +172,7 @@ class Engine:
                 for ep in self.config.endpoints
             ):
                 raise RuntimeError("Selected speaker endpoint is offline")
-            if mode == "sync":
+            if mode in ("sync","level"):
                 available = [ch for ep in self.config.endpoints if ep.match_client_id in self.connected() for ch in ep.source_channels]
                 if any(available.count(ch) != 1 for ch in CHANNELS):
                     raise RuntimeError("Synchronization requires all seven uniquely routed non-LFE channels online")
@@ -210,11 +212,12 @@ class Engine:
             pace = None
             count = 0
             next_reconcile = 0.0
-            generator = sync_pcm(cycles, chunk_frames, level) if mode == "sync" else test_pcm(cycles, channel, chunk_frames)
+            generator = (level_pcm(cycles, chunk_frames, level) if mode == "level" else
+                         sync_pcm(cycles, chunk_frames, level) if mode == "sync" else test_pcm(cycles, channel, chunk_frames))
             for raw in generator:
                 if loop.time() >= next_reconcile:
                     await self.reconcile()
-                    if mode == "sync" and any(ep.match_client_id not in self.connected() for ep in self.config.endpoints if any(ch in CHANNELS for ch in ep.source_channels)):
+                    if mode in ("sync","level") and any(ep.match_client_id not in self.connected() for ep in self.config.endpoints if any(ch in CHANNELS for ch in ep.source_channels)):
                         raise RuntimeError("Endpoint disconnected during synchronization")
                     next_reconcile = loop.time() + 0.25
                 if stream.is_stopped or not group.clients:
