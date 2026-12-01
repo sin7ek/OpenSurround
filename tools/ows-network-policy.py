@@ -1,0 +1,103 @@
+#!/usr/bin/python3
+"""Reference AP packet access policy. Install as root-owned executable."""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+STATE = Path("/etc/opensurround/network.json")
+NFT = "/usr/sbin/nft"
+TABLE = "ows_access"
+MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
+DEFAULT = ["ba:e2:77:53:92:df", "d6:72:7b:e4:88:20", "c0:ee:fb:58:4e:1e", "04:b1:67:1f:8a:84"]
+
+def nft(*args, data=None, check=True):
+    return subprocess.run([NFT, *args], input=data, text=True, capture_output=True, check=check, timeout=10)
+
+def load():
+    d = json.loads(STATE.read_text())
+    if not isinstance(d["macs"], list) or not all(isinstance(m, str) and MAC.fullmatch(m) for m in d["macs"]):
+        raise ValueError("Invalid MAC registry")
+    if type(d["internet"]) is not bool:
+        raise ValueError("Invalid internet setting")
+    return d
+
+def save(d):
+    STATE.parent.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE.parent, delete=False) as f:
+        json.dump(d, f)
+        name = f.name
+    os.replace(name, STATE)
+
+def rules(d):
+    macs = ", ".join(sorted(set(d["macs"])))
+    elements = f"elements = {{ {macs} }};" if macs else ""
+    return f"""table inet {TABLE} {{
+ set approved {{ type ether_addr; {elements} }}
+ set discovery {{ type ifname; flags timeout; }}
+ chain input {{
+  type filter hook input priority -10; policy accept;
+  ip daddr 10.77.0.1 tcp dport {{ 8927, 8938 }} iifname != "wlp2s0" counter drop
+  iifname "wlp2s0" iifname @discovery return
+  iifname "wlp2s0" ether saddr != @approved counter drop
+ }}
+ chain forward {{
+  type filter hook forward priority -10; policy accept;
+  iifname "wlp2s0" ether saddr != @approved counter drop
+  {"iifname \"wlp2s0\" counter drop" if not d["internet"] else ""}
+ }}
+}}
+"""
+
+def apply(d):
+    exists = nft("list", "table", "inet", TABLE, check=False).returncode == 0
+    batch = (f"delete table inet {TABLE}\n" if exists else "") + rules(d)
+    nft("-c", "-f", "-", data=batch)
+    nft("-f", "-", data=batch)
+
+def main():
+    if os.geteuid() != 0 or len(sys.argv) != 2:
+        raise SystemExit("Root and one fixed action required")
+    action = sys.argv[1]
+    if action == "init":
+        if not STATE.exists():
+            save({"macs": DEFAULT, "internet": False})
+        apply(load())
+    elif action == "apply":
+        apply(load())
+    elif action == "disable":
+        nft("delete", "table", "inet", TABLE, check=False)
+    elif action == "status":
+        d = load()
+        result = nft("list", "table", "inet", TABLE, check=False)
+        discovery = nft("list", "set", "inet", TABLE, "discovery", check=False)
+        print(json.dumps({**d, "active": result.returncode == 0,
+                          "discovery": discovery.returncode == 0 and "wlp2s0" in discovery.stdout}))
+    elif action == "discover":
+        # Reopening resets the timer. Timeout is enforced by the kernel.
+        nft("flush", "set", "inet", TABLE, "discovery")
+        nft("add", "element", "inet", TABLE, "discovery", "{", "wlp2s0", "timeout", "120s", "}")
+    elif action == "close":
+        nft("flush", "set", "inet", TABLE, "discovery")
+    elif action in ("approve", "revoke", "internet-on", "internet-off"):
+        d = load()
+        if action in ("approve", "revoke"):
+            mac = sys.stdin.readline(64).strip().lower()
+            if not MAC.fullmatch(mac):
+                raise ValueError("Invalid MAC")
+            if action == "approve":
+                d["macs"] = sorted(set(d["macs"]) | {mac})
+            else:
+                d["macs"] = [m for m in d["macs"] if m != mac]
+        else:
+            d["internet"] = action == "internet-on"
+        apply(d)
+        save(d)
+    else:
+        raise SystemExit("Unknown action")
+
+if __name__ == "__main__":
+    main()
