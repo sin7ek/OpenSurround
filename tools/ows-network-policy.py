@@ -48,8 +48,10 @@ def rules(d):
  set discovery {{ type ifname; flags timeout; }}
  chain input {{
   type filter hook input priority -10; policy accept;
+  ip daddr 10.77.0.1 tcp dport {{ 8927, 8938 }} iifname != "wlp2s0" limit rate 3/minute log prefix "OWS non-AP denied: "
   ip daddr 10.77.0.1 tcp dport {{ 8927, 8938 }} iifname != "wlp2s0" counter drop
   iifname "wlp2s0" iifname @discovery udp dport 67 return
+  iifname "wlp2s0" ether saddr != @approved limit rate 3/minute log prefix "OWS MAC denied: "
   iifname "wlp2s0" ether saddr != @approved counter drop
   iifname "wlp2s0" udp dport {{ 53, 67 }} return
   iifname "wlp2s0" tcp dport 53 return
