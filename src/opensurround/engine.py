@@ -25,6 +25,8 @@ class Engine:
     def __init__(self, config, server):
         if not config.strict_client_ids:
             raise ValueError("Persistent engine requires distinct explicit client IDs")
+        if any(not 0 <= c < 8 for ep in config.endpoints for c in ep.source_channels):
+            raise ValueError("Reference engine requires channels 0–7")
         if not 5 <= config.chunk_ms <= 100 or not 100 <= config.buffer_lead_ms <= 3000:
             raise ValueError("Invalid reference engine timing")
         self.config = config
@@ -34,6 +36,7 @@ class Engine:
         self.task = None
         self.lock = asyncio.Lock()
         self.previous = {}
+        self.names = {}
         self.stats = {ep.match_client_id: {"connects": 0, "disconnects": 0,
                      "last_connected": None, "last_disconnected": None} for ep in config.endpoints}
         self.result = None
@@ -56,6 +59,7 @@ class Engine:
                 stat["disconnects"] += 1
                 stat["last_disconnected"] = time.time()
             if connection is not None:
+                self.names[cid] = current.name
                 stat["connects"] += 1
                 stat["last_connected"] = time.time()
                 if self.config.auto_trust_unpaired:
@@ -82,7 +86,7 @@ class Engine:
             cid = ep.match_client_id
             client = clients.get(cid)
             rows.append({"name": ep.name, "client_id": cid,
-                         "player": client.name if client else ep.match_name,
+                         "player": client.name if client else self.names.get(cid, ep.match_name),
                          "connected": client is not None,
                          "in_group": bool(client and self.group and client in self.group.clients),
                          "channels": ep.source_channels, **self.stats[cid]})
@@ -277,8 +281,10 @@ async def serve(config_path, socket_path):
         if listener:
             listener.close()
             await listener.wait_closed()
-        await engine.stop()
-        await server.close()
+        try:
+            await engine.stop()
+        finally:
+            await server.close()
         if owns_socket:
             socket_path.unlink(missing_ok=True)
 
