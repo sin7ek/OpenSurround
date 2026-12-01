@@ -14,7 +14,6 @@ import subprocess
 import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import deque
-from engine_client import engine_request, engine_status
 
 def run(*args):
     try:
@@ -96,10 +95,10 @@ let token="";
 async function netAction(kind){if(!token)return;if(!confirm("Apply network action: "+kind+"?"))return;try{const r=await fetch("/api/network/"+kind,{method:"POST",headers:{"Content-Type":"application/json","X-OWS-Token":token},body:JSON.stringify({mac:el("policyMac").value})});const d=await r.json();el("policyResult").textContent=r.ok?"Network action applied":d.error}catch(e){el("policyResult").textContent=String(e)}}
 async function action(kind,channel=null){try{const r=await fetch("/api/test/"+kind,{method:"POST",headers:{"Content-Type":"application/json","X-OWS-Token":token},body:JSON.stringify({cycles:Number(el("cycles").value),channel})});const d=await r.json();el("actionResult").textContent=r.ok?"Command accepted":d.error}catch(e){el("actionResult").textContent=String(e)}}
 async function refresh(){try{const response=await fetch('/api/status',{cache:'no-store'});if(!response.ok)throw Error(response.status);const d=await response.json();
-token=d.token||"";const j=d.test;const e=d.engine||{};el('engineState').textContent=e.available?('Persistent engine · '+(e.active?'Playing':'Idle')+' · '+e.connected_count+' connected · '+(e.result?.state||'No completed test')):'Legacy test mode · '+(e.error||'Engine unavailable');el('speakerControls').replaceChildren();for(const [i,name] of ['FL','FR','C','LFE','SL','SR','HL','HR'].entries()){const b=tag('button',name);b.disabled=!token||!e.available||e.active||j.active||!e.endpoints.some(n=>n.connected&&n.channels.includes(i));b.onclick=()=>action('audio',i);el('speakerControls').append(b,document.createTextNode(' '))}el('job').textContent=j.kind?j.kind+' · '+(j.active?(j.stopping?'Stopping':'Running'):'Exit code '+j.exit_code):'No managed test';el('joblog').textContent=d.test_log||'';el('audio').disabled=!token||j.active||(e.available?(e.active||!e.connected_count):d.listening!==false);el('fit').disabled=!token||j.active||e.active;el('stop').disabled=!token||(!j.active&&!e.active)||j.stopping;
+token=d.token||"";const j=d.test;const e=d.engine||{};el('engineState').textContent=e.available?('Persistent engine · '+(e.active?'Playing':'Idle')+' · '+e.connected_count+' connected · '+(e.result?.state||'No completed test')):'Legacy test mode · '+(e.error||'Engine unavailable');el('speakerControls').replaceChildren();for(const [i,name] of ['FL','FR','C','LFE','SL','SR','HL','HR'].entries()){const b=tag('button',name);b.disabled=!token||!e.available||e.active||j.active||!e.endpoints.some(n=>n.connected&&n.channels.includes(i));b.onclick=()=>action('audio',i);el('speakerControls').append(b,document.createTextNode(' '))}el('job').textContent=e.active?'Audio engine test running':j.kind?j.kind+' · '+(j.active?(j.stopping?'Stopping':'Running'):'Exit code '+j.exit_code):'No managed test';el('joblog').textContent=e.available&&(!j.active&&j.kind!=='devicefit')?(d.engine_log||''):d.test_log||'';el('audio').disabled=!token||j.active||(e.available?(e.active||!e.connected_count):d.listening!==false);el('fit').disabled=!token||j.active||e.active;el('stop').disabled=!token||(!j.active&&!e.active)||j.stopping;
 el('status').textContent=(d.listening===null?'Audio listener unknown':d.listening?'Audio listener online':'Audio listener offline')+' · '+Object.keys(d.sockets).length+' TCP peers · '+d.time;
 const p=d.network_policy||{};el('policyStatus').textContent=p.available?(p.active?'Packet filter active':'Packet filter inactive')+' · '+(p.discovery?'Discovery open':'Discovery closed')+' · Internet '+(p.internet?'on':'off'):(p.error||'Policy unavailable');el('policyMacs').textContent=(p.macs||[]).join(' · ');for(const b of el('policyControls').querySelectorAll('button'))b.disabled=!token||!p.available||!p.active||j.active||(e.available?e.active:d.listening!==false);
-el('nodes').replaceChildren();for(const n of d.endpoints){const a=tag('article','');const live=e.endpoints?.find(x=>x.client_id===n.client_id);a.append(tag('strong',n.name+' · '+(live?.player||n.player||'Unknown')),tag('p',live?(live.connected?'Connected':'Offline')+' · '+live.connects+' connects / '+live.disconnects+' disconnects':'Historical diagnostics'),tag('p','Channels: '+n.channels.join(', ')+' | ID: '+(n.client_id||'name matching')),tag('p','Late chunks: '+n.late_chunks_in_tail+' · disconnects: '+n.disconnects_in_tail+' (log tail)'),tag('small',n.last_summary||'No audio summary in log tail'));el('nodes').append(a)}
+el('nodes').replaceChildren();for(const n of d.endpoints){const a=tag('article','');const live=e.endpoints?.find(x=>x.client_id===n.client_id);a.append(tag('strong',n.name+' · '+(live?.player||n.player||'Unknown')),tag('p',live?(live.connected?'Connected':'Offline')+' · '+live.connects+' connects / '+live.disconnects+' disconnects':'Historical diagnostics'),tag('p','Channels: '+n.channels.join(', ')+' | ID: '+(n.client_id||'name matching')),tag('p',e.available?'Last connected: '+(live?.last_connected?new Date(live.last_connected*1000).toLocaleTimeString():'—'):'Late chunks: '+n.late_chunks_in_tail+' · disconnects: '+n.disconnects_in_tail+' (log tail)'),tag('small',e.available?'Live connection state from engine; legacy log counters are historical':n.last_summary||'No audio summary in log tail'));el('nodes').append(a)}
 const table=tag('table','');const header=tag('tr','');for(const h of ['IP / MAC','TCP','Send-Q (bytes)','RSSI','TX / RX','Retries / failed','Wi-Fi state','Policy'])header.append(tag('th',h));table.append(header);
 const rows=[...d.stations];for(const ip of Object.keys(d.sockets))if(!rows.some(s=>s.ip===ip))rows.push({ip});for(const s of rows){const t=d.sockets[s.ip];const tr=tag('tr','');for(const v of [(s.ip||'Unknown IP')+' / '+(s.mac||'—'),t?'Connected':'—',t?t.send_q:'—',s.signal||'—',(s['tx bitrate']||'—')+' / '+(s['rx bitrate']||'—'),(s['tx retries']||'—')+' / '+(s['tx failed']||'—'),s.authorized==='yes'?'Authorized':s.associated==='yes'?'Associated':'Unknown / pending',p.active&&s.mac?((p.macs||[]).includes(s.mac)?'Approved MAC':'Restricted'):'—'])tr.append(tag('td',v));table.append(tr)}el('network').replaceChildren(table);el('events').textContent=d.events.join('\n')||'No matching events';el('errors').textContent=Object.entries(d.errors).filter(([k,v])=>v).map(([k,v])=>k+': '+v).join(' | ');
 }catch(e){el('status').textContent='Dashboard refresh failed: '+e}finally{setTimeout(refresh,3000)}}refresh();
@@ -118,6 +117,7 @@ def main():
     with a.config.open("rb") as f:
         config = tomllib.load(f)
     from dashboard_test_controller import TestController
+    from engine_client import engine_request, engine_status
     engine_socket = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "opensurround" / "engine.sock"
     password = os.environ.get("OWS_DASHBOARD_PASSWORD", "")
     if a.password_file:
@@ -235,7 +235,11 @@ def main():
                     policy = network_policy()
                 except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
                     policy = {"available": False, "error": str(exc)}
-                data.update(test=job, test_log=controller.tail(), token=token if a.enable_tests else None, network_policy=policy, engine=engine_status(engine_socket))
+                engine = engine_status(engine_socket)
+                engine_log = ""
+                if engine.get("available"):
+                    engine_log, _ = run("journalctl", "--user", "-u", "opensurround-engine.service", "-n", "50", "--no-pager", "-o", "short-iso")
+                data.update(test=job, test_log=controller.tail(), token=token if a.enable_tests else None, network_policy=policy, engine=engine, engine_log=engine_log)
                 body, mime = json.dumps(data).encode(), "application/json"
             else:
                 self.send_error(404)
