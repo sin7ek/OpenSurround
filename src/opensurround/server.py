@@ -101,7 +101,7 @@ class RestrictedSendspinServer(SendspinServer):
         return await super().on_client_connect(request)
 
 
-async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -> None:
+async def create_server(config: Config, state_dir: str = ".opensurround") -> SendspinServer:
     loop = asyncio.get_running_loop()
     state = Path(state_dir)
     identity = _load_or_create_identity(state / "identity.key")
@@ -122,6 +122,12 @@ async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -
         allow_unencrypted=True,
         **restriction,
     )
+    return server
+
+
+async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -> None:
+    loop = asyncio.get_running_loop()
+    server = await create_server(config, state_dir)
     try:
         await server.start_server(port=config.port, host=config.host, discover_clients=not config.strict_client_ids)
         _LOG.info("Sendspin server listening on %s:%s", config.host, config.port)
