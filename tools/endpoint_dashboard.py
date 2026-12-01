@@ -88,12 +88,23 @@ def main():
     p.add_argument("--interface", default="wlp2s0")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8098)
-    p.add_argument("--enable-tests", action="store_true", help="Requires OWS_DASHBOARD_PASSWORD")
+    p.add_argument("--enable-tests", action="store_true", help="Requires a password")
+    p.add_argument("--password-file", type=Path, help="Private file containing the dashboard password")
     a = p.parse_args()
     with a.config.open("rb") as f:
         config = tomllib.load(f)
     from dashboard_test_controller import TestController
     password = os.environ.get("OWS_DASHBOARD_PASSWORD", "")
+    if a.password_file:
+        try:
+            with a.password_file.open("r", encoding="utf-8") as secret:
+                if os.fstat(secret.fileno()).st_mode & 0o077:
+                    p.error("Password file must not be accessible to group or other users")
+                password = secret.read(4097).rstrip("\n")
+                if len(password) > 4096:
+                    p.error("Password file too large")
+        except OSError as exc:
+            p.error(f"Cannot read password file: {exc}")
     import ipaddress
     if a.enable_tests and a.host != "localhost":
         try:
@@ -107,7 +118,7 @@ def main():
         allowed_hosts.update((f"127.0.0.1:{a.port}", f"localhost:{a.port}"))
     allowed_origins = {"http://" + host for host in allowed_hosts}
     if a.enable_tests and len(password) < 16:
-        p.error("Set OWS_DASHBOARD_PASSWORD to at least 16 characters")
+        p.error("Set a dashboard password of at least 16 characters")
     expected = "Basic " + base64.b64encode(("ows:" + password).encode()).decode()
     token = secrets.token_urlsafe(32)
     controller = TestController(Path(__file__).resolve().parents[1], a.config, config["server"]["port"], Path(__file__).resolve().parents[1] / "dashboard-runs", run)
