@@ -97,3 +97,19 @@ def test_incomplete_source_chunk_rejected():
     from opensurround.protocol_source import protocol_pcm
     with pytest.raises(ValueError,match="whole positive chunks"):
         list(protocol_pcm(10,15*48))
+
+
+@pytest.mark.parametrize("lead",[20,30,40,50,75])
+def test_isolated_engine_accepts_experimental_lead(lead):
+    from opensurround.config import Config, EndpointConfig, PipelineTuning
+    from opensurround.engine import Engine
+    config=Config("lab","127.0.0.1",0,20,lead,False,False,(EndpointConfig("virtual","virtual",(0,1),match_client_id="virtual"),),True)
+    tuning=PipelineTuning(experimental_low_latency=True,minimum_lead_ms=10,send_ahead_ms=lead)
+    with pytest.raises(ValueError,match="Invalid reference engine timing"):
+        Engine(config,None)
+    assert Engine(config,None,experimental_tuning=tuning).config.buffer_lead_ms==lead
+    from dataclasses import replace
+    with pytest.raises(ValueError,match="isolated loopback"):
+        Engine(replace(config,host="0.0.0.0"),None,experimental_tuning=tuning)
+    with pytest.raises(ValueError,match="isolated loopback"):
+        Engine(replace(config,port=8927),None,experimental_tuning=tuning)
