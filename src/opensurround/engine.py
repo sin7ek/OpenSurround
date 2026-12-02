@@ -219,7 +219,7 @@ class Engine:
                 await asyncio.gather(self.task, return_exceptions=True)
             return self.status()
 
-    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy", source=None):
+    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy", source=None, prerender_budget_mib=256):
         group = self.group
         stream = None
         producer=None
@@ -254,7 +254,7 @@ class Engine:
                 generator = iter(source)
             if render_mode=="prerender":
                 before=cpu_snapshot()
-                generator=await asyncio.to_thread(render_pcm,generator)
+                generator=await asyncio.to_thread(render_pcm,generator,prerender_budget_mib*1024**2)
                 after=cpu_snapshot()
                 monitor.render={"duration_ms":round((after[0]-before[0])*1000,3),"bytes":sum(map(len,generator)),**cpu_delta(before,after)}
             if render_mode=="buffered":
