@@ -20,8 +20,52 @@ for p in "$dir" "$unit" "$root"; do
     [[ "$p" =~ ^/[a-zA-Z0-9_./-]+$ ]] || exit 1
 done
 [[ ! -e "$dir" && ! -e "$unit" ]] || { echo "Terminal already configured; preserve existing certificates."; exit 1; }
-sudo apt-get install -y ttyd openssl curl
-help="$(ttyd --help 2>&1 || true)"
+sudo apt-get install -y openssl curl ca-certificates
+# Prefer the distribution package when available; otherwise use a pinned upstream release.
+ttyd_bin=""
+for candidate in /usr/bin/ttyd /usr/local/bin/ttyd; do
+    if [[ -x "$candidate" ]]; then ttyd_bin="$candidate"; break; fi
+done
+if [[ -z "$ttyd_bin" ]]; then
+    candidate="$(LC_ALL=C apt-cache policy ttyd | awk '/Candidate:/ {print $2}')"
+    if [[ -n "$candidate" && "$candidate" != "(none)" ]]; then
+        sudo apt-get install -y ttyd
+        ttyd_bin=/usr/bin/ttyd
+    else
+        version=1.7.7
+        case "$(dpkg --print-architecture)" in
+            amd64) asset=ttyd.x86_64 ;;
+            arm64) asset=ttyd.aarch64 ;;
+            *) echo "Unsupported architecture for upstream ttyd fallback"; exit 1 ;;
+        esac
+        download="$(mktemp -d)"
+        trap 'rm -rf "$download"' EXIT
+        base="https://github.com/tsl0922/ttyd/releases/download/$version"
+        echo "Downloading official ttyd $version ($asset)"
+        for file in SHA256SUMS "$asset"; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 "$base/$file" -o "$download/$file"
+        done
+        python3 - "$download" "$asset" <<'VERIFY'
+import hashlib, pathlib, re, sys
+directory, asset = pathlib.Path(sys.argv[1]), sys.argv[2]
+matches = []
+for line in (directory / "SHA256SUMS").read_text().splitlines():
+    fields = line.split()
+    if len(fields) == 2 and fields[1].lstrip("*").removeprefix("./") == asset and re.fullmatch(r"[a-fA-F0-9]{64}", fields[0]):
+        matches.append(fields[0].lower())
+if len(matches) != 1 or hashlib.sha256((directory / asset).read_bytes()).hexdigest() != matches[0]:
+    raise SystemExit("Upstream SHA256 verification failed")
+print("Upstream SHA256 verified")
+VERIFY
+        chmod 700 "$download/$asset"
+        "$download/$asset" --version | grep -F "$version"
+        sudo install -o root -g root -m 0755 "$download/$asset" /usr/local/bin/ttyd
+        ttyd_bin=/usr/local/bin/ttyd
+        rm -rf "$download"
+        trap - EXIT
+    fi
+fi
+help="$("$ttyd_bin" --help 2>&1 || true)"
 for opt in --ssl-ca --check-origin --once --writable --index; do
     grep -q -- "$opt" <<<"$help" || { echo "Installed ttyd lacks $opt"; exit 1; }
 done
@@ -30,7 +74,7 @@ tmp="$(mktemp -d)"
 pid=""
 trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$tmp"' EXIT
 # Obtain the packaged frontend over a private Unix socket, never expose an unauthenticated shell.
-ttyd -i "$tmp/frontend.sock" /usr/bin/false >"$tmp/ttyd.log" 2>&1 &
+"$ttyd_bin" -i "$tmp/frontend.sock" /usr/bin/false >"$tmp/ttyd.log" 2>&1 &
 pid=$!
 for i in {1..50}; do
     [[ -S "$tmp/frontend.sock" ]] && break
@@ -57,7 +101,7 @@ Description=OpenSurround on-demand maintenance terminal
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ttyd --interface $host --port 7681 --ssl --ssl-cert $dir/server.crt --ssl-key $dir/server.key --ssl-ca $dir/ca.crt --check-origin --max-clients 1 --once --writable --index $dir/index.html /bin/bash -l
+ExecStart=$ttyd_bin --interface $host --port 7681 --ssl --ssl-cert $dir/server.crt --ssl-key $dir/server.key --ssl-ca $dir/ca.crt --check-origin --max-clients 1 --once --writable --index $dir/index.html /bin/bash -l
 WorkingDirectory=$root
 RuntimeMaxSec=1800
 KillMode=control-group
