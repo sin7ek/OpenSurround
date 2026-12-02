@@ -236,6 +236,16 @@ function protocolDiagnostics(result,wrap){
   const details=tag('details','');details.append(tag('summary',run.render_mode+' — timing & timestamp diagnostics'));
   const metrics=run.server_timing?.summary?.metrics||{};
   if(Object.keys(metrics).length){details.append(table(['Metric (ms)','Samples','Mean','P50','P95','P99','P99.9','Max'],Object.entries(metrics).map(([k,v])=>[k.replaceAll('_',' '),v.count,number(v.mean),number(v.p50),number(v.p95),number(v.p99),number(v.p99_9),number(v.max)])))}
+  const stages={...(run.server_timing?.stage_metrics||{})};
+  const buffer=run.server_timing?.buffer||{};
+  if(buffer.generation_ms)stages.producer_generation_ms=buffer.generation_ms;
+  if(buffer.enqueue_wait_ms)stages.producer_enqueue_wait_ms=buffer.enqueue_wait_ms;
+  if(Object.keys(stages).length){
+   details.append(tag('h4','Pipeline stage instrumentation'),table(['Stage (ms)','Samples','Mean','P50','P95','P99','P99.9','Max'],Object.entries(stages).map(([k,v])=>[k.replace(/_ms$/,'').replaceAll('_',' '),v.count,number(v.mean),number(v.p50),number(v.p95),number(v.p99),number(v.p99_9),number(v.max)])));
+   details.append(tag('small','Stage times are not additive: producer and consumer may overlap. Buffer residence and requested sleep are intentional delays; SDK commit is not wire transmission.'));
+   const peaks=Object.entries(run.server_timing?.stage_spikes||{}).flatMap(([k,events])=>events.slice(0,3).map(e=>[k.replaceAll('_',' '),e.chunk,number(e.source_ms/1000),number(e.ms)]));
+   if(peaks.length)details.append(tag('h4','Largest stage delays (top 3 per stage)'),table(['Stage','Chunk','Source s','Duration ms'],peaks));
+  }
   const spikes=run.server_timing?.summary?.top_pacing_spikes||[];
   if(spikes.length){details.append(tag('h4','Largest pacing spikes'),table(['Chunk','Source s','Slip ms','Commit ms'],spikes.map(r=>[r[0],number(r[1]/1000),number(r[7]),number(r[5]-r[4])])));}
   const endpoints=run.endpoints||[];
