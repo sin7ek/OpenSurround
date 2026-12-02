@@ -16,12 +16,18 @@ class ProtocolConfig:
     endpoints: int = 4
     render_mode: str = "buffered"
     record_energy: bool = True
+    seconds: float = 1.5
+    pattern: str = "tone"
 
     def __post_init__(self):
         if type(self.endpoints) is not int or not 1<=self.endpoints<=4:
             raise ValueError("Use 1–4 virtual stereo endpoints")
         if self.render_mode not in ("live","prerender","buffered","all") or type(self.record_energy) is not bool:
             raise ValueError("Invalid protocol benchmark settings")
+        from opensurround.protocol_source import validate_duration
+        validate_duration(self.seconds,self.render_mode)
+        if self.pattern not in ("tone","multichannel") or (self.pattern=="tone" and self.seconds!=1.5):
+            raise ValueError("Use multichannel pattern for endurance tests")
 
 async def protocol_suite(config, progress, cancelled):
     from opensurround.protocol_lab import run_loopback
@@ -31,7 +37,11 @@ async def protocol_suite(config, progress, cancelled):
         if cancelled(): break
         progress({"protocol_mode":mode,"completed":i,"total":len(modes)})
         before=read_live() if config.record_energy else {}
-        task=asyncio.create_task(run_loopback(config.endpoints,mode))
+        if config.pattern=="tone" and config.seconds==1.5:
+            task=asyncio.create_task(run_loopback(config.endpoints,mode))
+        else:
+            task=asyncio.create_task(run_loopback(config.endpoints,mode,config.seconds,config.pattern,
+                lambda point:progress({"protocol_mode":mode,"completed":i,"total":len(modes),**point})))
         try:
             while not task.done():
                 if cancelled():
