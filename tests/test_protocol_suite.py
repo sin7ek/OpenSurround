@@ -58,3 +58,27 @@ def test_long_comparison(monkeypatch,seconds,budget,expected):
     assert result["qualified"]
     assert points[-1]["completed"]==len(expected)
     assert bool(result["skipped"])==("prerender" not in expected)
+
+
+@pytest.mark.parametrize("kwargs",[
+    {"producer_buffer_ms":0},{"producer_buffer_ms":501},{"producer_prefill_ms":501},
+    {"producer_prefill_ms":True},{"send_ahead_ms":99},{"send_ahead_ms":3010},
+    {"catchup_burst":0},{"catchup_burst":17}])
+def test_invalid_pipeline_tuning(kwargs):
+    with pytest.raises(ValueError):
+        ProtocolConfig(**kwargs)
+
+def test_custom_tuning_forwarded(monkeypatch):
+    calls=[]
+    async def fake(n,mode,**kwargs):
+        calls.append((mode,kwargs["tuning"]))
+        return {"qualified":True,"render_mode":mode}
+    monkeypatch.setattr(protocol_lab,"run_loopback",fake)
+    monkeypatch.setattr("opensurround.protocol_source.available_memory",lambda:8*1024**3)
+    config=ProtocolConfig(render_mode="all",record_energy=False,producer_buffer_ms=1000,
+        producer_prefill_ms=500,send_ahead_ms=500,catchup_burst=2)
+    result=asyncio.run(protocol_suite(config,lambda p:None,lambda:False))
+    assert result["qualified"]
+    assert [mode for mode,_ in calls]==["live","prerender","buffered"]
+    assert all(t==config.tuning() for _,t in calls)
+    assert config.tuning().send_ahead_ms==500
