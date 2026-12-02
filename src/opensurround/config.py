@@ -64,3 +64,25 @@ def load_config(path: str | Path) -> Config:
         endpoints=tuple(endpoints),
         strict_client_ids=strict,
     )
+
+
+@dataclass(frozen=True)
+class PipelineTuning:
+    """Isolated protocol benchmark knobs, not persistent production settings."""
+    producer_buffer_ms: int = 500
+    producer_prefill_ms: int = 250
+    send_ahead_ms: int = 1000
+    catchup_burst: int = 4
+
+    def __post_init__(self):
+        if any(type(x) is not int for x in (self.producer_buffer_ms,self.producer_prefill_ms,self.send_ahead_ms,self.catchup_burst)):
+            raise ValueError("Pipeline tuning requires integer values")
+        if not 40 <= self.producer_buffer_ms <= 4000 or self.producer_buffer_ms % 20:
+            raise ValueError("Producer buffer must be 40–4000 ms in steps of 20 ms")
+        # Preserve the original 250 ms prefill (rounded up to 260 ms).
+        if not 20 <= self.producer_prefill_ms <= self.producer_buffer_ms:
+            raise ValueError("Producer prefill must be between 20 ms and buffer capacity")
+        if not 100 <= self.send_ahead_ms <= 3000 or self.send_ahead_ms % 20:
+            raise ValueError("Send-ahead must be 100–3000 ms in steps of 20 ms")
+        if not 1 <= self.catchup_burst <= 16:
+            raise ValueError("Catch-up burst must be 1–16 chunks")
