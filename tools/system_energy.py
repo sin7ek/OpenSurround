@@ -4,6 +4,9 @@ import sqlite3
 import time
 from pathlib import Path
 import os
+import re
+import subprocess
+import shutil
 
 STATE = Path("/var/lib/opensurround-energy")
 LIVE = Path("/run/opensurround-energy/live.json")
@@ -30,23 +33,73 @@ def cpu_ticks():
     ticks = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
     return sum(ticks), sum(ticks[3:5])
 
+
+def thermal_sensors(root=Path("/sys/class/hwmon")):
+    rows = []
+    for p in sorted(root.glob("hwmon*")):
+        try:
+            driver = (p / "name").read_text().strip()
+        except OSError:
+            continue
+        for t in sorted(p.glob("temp*_input")):
+            try:
+                value = int(t.read_text()) / 1000
+                label_path = p / t.name.replace("_input", "_label")
+                label = label_path.read_text().strip() if label_path.exists() else t.name.split("_")[0]
+                rows.append(dict(driver=driver, label=label, temperature_c=value))
+            except (OSError, ValueError):
+                continue
+    return rows
+
+def cpu_temperature(rows):
+    cpu = [r for r in rows if r["driver"] in ("coretemp", "k10temp", "zenpower", "cpu_thermal")]
+    package = [r for r in cpu if r["label"].lower().startswith(("package", "tdie"))]
+    selected = package or cpu
+    return max((r["temperature_c"] for r in selected), default=None)
+
+def parse_smart(data):
+    attrs = {a["name"]: a for a in data.get("ata_smart_attributes", {}).get("table", [])}
+    nvme = data.get("nvme_smart_health_information_log", {})
+    def raw(name):
+        return attrs.get(name, {}).get("raw", {}).get("value")
+    life = attrs.get("SSD_Life_Left", {}).get("value")
+    if life is None and isinstance(nvme.get("percentage_used"), int):
+        life = max(0, 100 - nvme["percentage_used"])
+    counters = {name: raw(name) for name in ("Reported_Uncorrect", "Unexpect_Power_Loss_Ct", "Retired_Block_Count", "Reallocated_Event_Count", "Reallocated_Sector_Ct", "Current_Pending_Sector", "Offline_Uncorrectable", "Lifetime_Writes_GiB", "Lifetime_Reads_GiB") if raw(name) is not None}
+    counters.update({k: nvme[k] for k in ("media_errors", "unsafe_shutdowns", "data_units_read", "data_units_written") if k in nvme})
+    return dict(model=data.get("model_name"), capacity_bytes=data.get("user_capacity", {}).get("bytes"),
+                passed=data.get("smart_status", {}).get("passed"), temperature_c=data.get("temperature", {}).get("current", nvme.get("temperature")),
+                power_on_hours=data.get("power_on_time", {}).get("hours", nvme.get("power_on_hours")),
+                power_cycles=data.get("power_cycle_count", nvme.get("power_cycles")), life_indicator=life,
+                counters=counters, exit_status=data.get("smartctl", {}).get("exit_status"))
+
+def storage_health(root=Path("/sys/block")):
+    rows = []
+    for p in sorted(root.iterdir()):
+        if not re.fullmatch(r"(sd[a-z]+|nvme[0-9]+n[0-9]+)", p.name):
+            continue
+        device = "/dev/" + p.name
+        try:
+            result = subprocess.run(["/usr/sbin/smartctl", "-a", "-j", device], capture_output=True, text=True, timeout=4)
+            data = json.loads(result.stdout)
+            row = parse_smart(data)
+            row.update(device=device, available=row["passed"] is not None, timestamp=int(time.time()))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            row = dict(device=device, available=False, timestamp=int(time.time()))
+        rows.append(row)
+    return rows
+
 def system():
     mem = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
         key, value = line.split(":", 1)
         if key in ("MemTotal", "MemAvailable"):
             mem[key] = int(value.split()[0]) * 1024
-    temperatures = []
-    for p in Path("/sys/class/hwmon").glob("hwmon*"):
-        try:
-            if p.joinpath("name").read_text().strip() not in ("coretemp", "k10temp"):
-                continue
-            for t in p.glob("temp*_input"):
-                temperatures.append(int(t.read_text()) / 1000)
-        except (OSError, ValueError):
-            continue
+    sensors = thermal_sensors()
+    disk = shutil.disk_usage('/')
     return dict(memory_total=mem["MemTotal"], memory_used=mem["MemTotal"]-mem["MemAvailable"],
-                temperature_c=max(temperatures, default=None),
+                temperature_c=cpu_temperature(sensors), thermal_sensors=sensors,
+                disk_total=disk.total, disk_free=disk.free,
                 uptime_s=float(Path("/proc/uptime").read_text().split()[0]))
 
 def open_db(path):
@@ -69,6 +122,15 @@ def sample(previous, current, elapsed):
             continue
         result[key] = dict(name=name, watts=joules/elapsed, joules=joules)
     return result
+
+def read_storage():
+    try:
+        data = json.loads(Path("/run/opensurround-storage/live.json").read_text())
+        if not 0 <= time.time() - data["timestamp"] <= 900:
+            return {"available": False, "reason": "Storage sample stale"}
+        return data
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"available": False, "reason": "Optional SMART sampler not installed or running"}
 
 def read_live():
     try:
