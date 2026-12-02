@@ -80,7 +80,7 @@ def test_channel_check_blocks_older_commit(tmp_path,monkeypatch):
     def fake_fetch(root,*args,**kwargs):
         if "fetch" in args:
             assert args[-1]=="refs/heads/main"
-            git("update-ref","FETCH_HEAD",old)
+            git("fetch","--no-tags",".",old)
             return ""
         return original(root,*args,**kwargs)
     monkeypatch.setattr(updater,"git",fake_fetch)
