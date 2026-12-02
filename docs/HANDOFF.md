@@ -1,0 +1,36 @@
+# OpenSurround development handoff
+
+Updated 2026-12-02 — Development: `feature/reference-platform-512`.
+
+## Validated reference platform
+
+Intel NUC5CPYH, Debian 13, four virtual stereo endpoints, 48 kHz 16-bit eight-channel deterministic PCM over authenticated Sendspin localhost. No physical Wi-Fi or DAC-clock qualification yet.
+
+| Source duration | Live | Prerender | Buffered |
+| --- | --- | --- | --- |
+| 10 s | FAIL (8 timestamp errors; exact PCM) | PASS | PASS |
+| 60 s | PASS | PASS | PASS |
+| 300 s | PASS | PASS | PASS |
+
+Five-minute run: 172,800,000 stereo frames total; 691.2 MB PCM; all 12 reference hashes match; zero timestamp/format errors. Maximum pacing slip live 70.130 ms, prerender 133.208 ms, buffered 245.015 ms. Buffered: 0 producer underruns, 1668 catchups, 25-chunk capacity. These are single runs, not comparative performance certification.
+
+## Current implementation
+
+- WebUI navigation, appearance choices, width control and compact hardware tables installed by operator; backend thermal and SMART telemetry validated on NUC.
+- Hardware Health II: additive SQLite history, thermal/CPU/RAM/frequency/throttle/free-space metrics, SMART snapshots and increasing-counter trends, benchmark window overlays and JSON summaries. Regression tests written; execution and UI validation pending.
+- No audio-engine changes in Hardware Health II.
+- Root sampler code lives in /usr/local/lib/opensurround; refresh via reviewed installer after updating checkout. Existing storage timer continues to work; trigger once to refresh identity metadata. See endpoint-dashboard.md.
+- Historical SMART counters on reference SSD are nonzero and were unchanged across two short observations; not proof of current integrity. Avoid publishing raw serials.
+
+## Roadmap / next gates
+
+1. Validate Hardware Health II migration, service restart, data accumulation, missing-sensor behavior, browser charts, and benchmark JSON; run pytest.
+2. Audio Engine Diagnostics: exact timestamp discrepancy records, p50/p95/p99/p99.9 timing, separate producer/scheduler/SDK instrumentation and bounded peak traces. Preserve strict PCM and timestamp qualification. Re-test 10 s, 60 s, 300 s, then 15/60 min live and buffered.
+3. Endpoint resilience: real SDK disconnect/reconnect, uninterrupted unaffected endpoints, clock/buffer telemetry, CPU stress and CI protocol coverage.
+4. Physical reference: Wi-Fi endpoints, acoustic timing, long-running stability and measured output synchronization.
+5. Media integration: Jellyfin/Plex/FFmpeg; HDMI/eARC and decoding as separate gates.
+6. Public alpha: installation, docs, security and hardware portability.
+
+## Open issues
+
+No claim of bit-perfect physical playback. No formal ranking of pipeline performance. Hardware II does not yet include process-specific RAM, disk I/O latency, configurable alert thresholds, or automatic throttling diagnosis. Old hardware history cannot be reconstructed. Optional monitors must fail gracefully. Do not weaken timestamp validation to hide the intermittent failure.
