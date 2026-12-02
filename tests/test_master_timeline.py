@@ -60,3 +60,16 @@ def test_lead_windows_and_percentiles():
     assert r["lead_metrics_ms"]["after"]["count"]==100
     assert r["lead_windows"][0]["after_min_us"]==750000
     assert r["lead_metrics_ms"]["after"]["percentiles_complete"]
+
+
+def test_recovery_requires_five_consecutive_commits():
+    c=Clock()
+    t=MasterTimeline(c,48000,1000)
+    t.timestamp()
+    t.begin_recovery()
+    for i in range(5):
+        ts=t.timestamp()
+        c.now=ts-970000
+        t.accept(ts,ts,960)
+        assert (t.report()["recovery"]["elapsed_ms"] is not None)==(i==4)
+    assert t.report()["recovery"]["elapsed_ms"]==110
