@@ -122,7 +122,9 @@ class SyncLab:
             return {"active":self.active,"stage":self.stage,"result":self.result,
                     "history":[p.stem for p in history]}
 
-    def start(self, cycles, mic_channel, level="legacy", purpose="timing", fit_channel=None, fit_phase="unlabelled", fit_endpoint=None, fit_mode="left", broadband_ack=False):
+    def start(self, cycles, mic_channel, level="legacy", purpose="timing", fit_channel=None, fit_phase="unlabelled", fit_endpoint=None, fit_mode="left", broadband_ack=False, render_mode="prerender", pacing="legacy"):
+        if render_mode not in ("prerender","live") or pacing not in ("legacy","anchored"):
+            raise ValueError("Invalid timing experiment")
         if fit_phase not in ("unlabelled","before_reboot","after_reboot"):
             raise ValueError("Invalid reboot phase")
         if purpose=="fit" and (type(fit_channel) is not int or fit_channel not in CHANNELS or type(cycles) is not int or not 5<=cycles<=MAX_CYCLES):
@@ -167,16 +169,16 @@ class SyncLab:
             self.cancel.clear()
             self.stage = "preparing"
             self.result = None
-            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine,level,purpose,fit_channel,fit_phase,fit_endpoint,fit_mode,pair,broadband_ack),daemon=True).start()
+            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine,level,purpose,fit_channel,fit_phase,fit_endpoint,fit_mode,pair,broadband_ack,render_mode,pacing),daemon=True).start()
 
     def stop(self):
         self.cancel.set()
 
-    def run(self, device, cycles, mic_channel, before, level, purpose, fit_channel, fit_phase, fit_endpoint, fit_mode, pair, broadband_ack):
+    def run(self, device, cycles, mic_channel, before, level, purpose, fit_channel, fit_phase, fit_endpoint, fit_mode, pair, broadband_ack, render_mode, pacing):
         run_id = uuid4().hex
         result = {"id":run_id,"started":time.time(),"cycles":cycles,"mic_channel":mic_channel+1,
                   "analysis_version":3,"purpose":purpose,"probe_level":level,"probe_peak_dbfs":round(20*np.log10(PEAK_LEVELS[level]/32767),2),"probe_version":VERSION,"rate":RATE,"engine_before":before,
-                  "state":"failed"}
+                  "state":"failed","render_mode":render_mode,"pacing":pacing}
         if purpose=="fit":
             result.update(fit_channel=fit_channel,fit_phase=fit_phase,fit_client_id=next(ep["client_id"] for ep in before["endpoints"] if fit_channel in ep["channels"] and ep["connected"]))
         if purpose=="stereo_fit":
@@ -210,7 +212,7 @@ class SyncLab:
                         self.acoustic.update_meter(raw)
                     if owned is None and frames >= RATE:
                         mode = "level" if purpose == "level" else "stereo_fit" if purpose=="stereo_fit" else "fit" if purpose=="fit" else "sync"
-                        response = engine_request(self.socket,"start",cycles=cycles,mode=mode,level=level,channel=fit_channel if purpose=="fit" else None,endpoint=fit_endpoint,fit_mode=fit_mode,broadband_ack=broadband_ack)
+                        response = engine_request(self.socket,"start",cycles=cycles,mode=mode,level=level,channel=fit_channel if purpose=="fit" else None,endpoint=fit_endpoint,fit_mode=fit_mode,broadband_ack=broadband_ack,render_mode=render_mode,pacing=pacing)
                         owned = response["started"]
                         if response.get("test",{}).get("mode")!=mode or response.get("test",{}).get("level")!=level:
                             raise RuntimeError("Engine update required")
@@ -227,6 +229,19 @@ class SyncLab:
             result["engine_after"] = after
             if after["started"]!=owned or after["active"] or (after.get("result") or {}).get("state")!="completed":
                 raise RuntimeError("Engine did not complete the matching playback")
+            try:
+                trace=engine_request(self.socket,"timing",started=owned,offset=0)
+                total=trace["total"]
+                if type(total) is not int or not 0<=total<=60000:
+                    raise ValueError("Invalid trace length")
+                while len(trace["chunks"])<total:
+                    part=engine_request(self.socket,"timing",started=owned,offset=len(trace["chunks"]))
+                    if part["total"]!=total or not part["chunks"]:
+                        raise ValueError("Trace changed during retrieval")
+                    trace["chunks"].extend(part["chunks"])
+                result["server_timing"]=trace
+            except (OSError,ValueError,RuntimeError,KeyError) as exc:
+                result["server_timing_error"]=str(exc)
             prior = {ep["client_id"]:ep for ep in before["endpoints"]}
             finished = after["result"]["finished"]
             changes = []
@@ -258,6 +273,9 @@ class SyncLab:
                 result.update(analyse_fit(samples,cycles,fit_channel,level))
             else:
                 result.update(analyse_levels(samples,cycles,level) if purpose == "level" else analyse(samples,cycles,mic_channel))
+            if "server_timing" in result:
+                from opensurround.timing_monitor import correlate_acoustic
+                result["server_acoustic"]=correlate_acoustic(result)
             result["state"] = "completed" if result["complete"] else "incomplete"
             if purpose == "level":
                 result["balance"] = level_balance(result)
