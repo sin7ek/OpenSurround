@@ -18,6 +18,7 @@ from aiosendspin.server import AudioFormat
 
 from .config import load_config
 from .sync_signal import sync_pcm, level_pcm, fit_pcm, stereo_fit_pcm, stereo_schedule, CHANNELS, PEAK_LEVELS, MAX_CYCLES
+from .realtime import PCMBuffer, FixedScheduler, TimestampGuard
 from .timing_monitor import TimingMonitor, render_pcm, cpu_snapshot, cpu_delta
 from .routing import gain_int16, split_int16_interleaved
 from .server import create_server, _approve_encrypted_client, _make_feeder
@@ -151,8 +152,10 @@ class Engine:
             return self.status()
 
     async def start(self, cycles=2, channel=None, mode="tone", level="legacy", endpoint=None, fit_mode="left", broadband_ack=False, render_mode="prerender", pacing="legacy"):
-        if render_mode not in ("prerender","live") or pacing not in ("legacy","anchored"):
+        if render_mode not in ("prerender","live","buffered") or pacing not in ("legacy","anchored"):
             raise ValueError("Invalid timing experiment")
+        if render_mode=="buffered" and pacing!="anchored":
+            raise ValueError("Buffered pipeline requires fixed timeline")
         pair=None
         if mode=="stereo_fit":
             selected=[ep for ep in self.config.endpoints if ep.match_client_id==endpoint]
@@ -219,6 +222,9 @@ class Engine:
     async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy"):
         group = self.group
         stream = None
+        producer=None
+        guard=None
+        scheduler=None
         monitor = TimingMonitor(self.config.chunk_ms,render_mode,pacing)
         try:
             # Generate bounded PCM on demand; no temporary WAV or shell subprocess.
@@ -249,20 +255,32 @@ class Engine:
                 generator=await asyncio.to_thread(render_pcm,generator)
                 after=cpu_snapshot()
                 monitor.render={"duration_ms":round((after[0]-before[0])*1000,3),"bytes":sum(map(len,generator)),**cpu_delta(before,after)}
+            if render_mode=="buffered":
+                capacity=max(2,math.ceil(500/self.config.chunk_ms))
+                producer=PCMBuffer(generator,capacity,chunk_frames*16)
+                producer.start()
+                await producer.prefill(max(1,math.ceil(250/self.config.chunk_ms)))
+                scheduler=FixedScheduler(self.config.chunk_ms,self.config.buffer_lead_ms)
+                guard=TimestampGuard(self.config.chunk_ms)
             await self.reconcile()
             if not group.clients:
                 raise RuntimeError("Playback group ended during preparation")
             stream = group.start_stream(channel_resolver=lambda cid: self.channels[cid])
             monitor.begin(loop.time())
             nominal_origin=None
-            iterator=iter(generator)
+            iterator=iter(generator) if producer is None else None
             while True:
                 generate_start=loop.time()
-                try:
-                    raw=next(iterator)
-                except StopIteration:
-                    break
-                ready=loop.time()
+                if producer is not None:
+                    item=await producer.take(self.config.chunk_ms/1000)
+                    if item is None:break
+                    raw,ready=item
+                else:
+                    try:
+                        raw=next(iterator)
+                    except StopIteration:
+                        break
+                    ready=loop.time()
                 if loop.time() >= next_reconcile:
                     await self.reconcile()
                     if mode=="stereo_fit" and endpoint not in self.connected():
@@ -289,9 +307,13 @@ class Engine:
                 if count==preroll:
                     nominal_origin=end
                 nominal_due=nominal_origin+(count-preroll)*self.config.chunk_ms/1000 if nominal_origin is not None else None
-                monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((ready-generate_start)*1000,3))
+                monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((loop.time()-generate_start)*1000,3) if producer is not None else round((ready-generate_start)*1000,3))
+                if guard is not None:guard.observe(timestamp)
                 count += 1
                 if count <= preroll:
+                    continue
+                if scheduler is not None:
+                    await asyncio.sleep(scheduler.delay(count-preroll,loop.time()))
                     continue
                 if pace is None:
                     pace = loop.time()
@@ -321,7 +343,13 @@ class Engine:
             LOG.exception("Audio test failed")
             self.result = {"state": "failed", "error": str(exc), "finished": time.time()}
         finally:
+            if producer is not None:
+                await producer.close()
             self.timing = monitor.report()
+            if producer is not None:
+                self.timing["buffer"]=producer.report()
+                self.timing["timestamp_guard"]=guard.report() if guard else None
+                self.timing["scheduler"]={"catchups":scheduler.catchups,"max_burst":scheduler.max_burst} if scheduler else None
             if stream is not None:
                 await group.stop()
 
