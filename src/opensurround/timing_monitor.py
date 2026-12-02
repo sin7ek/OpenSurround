@@ -85,6 +85,20 @@ class TimingMonitor:
         self.count=0
         self.final_slip=None
         self.spikes=[]
+        self.stages={}
+        self.stage_spikes={}
+    def stage(self,name,seconds,index):
+        if not math.isfinite(seconds): return
+        value=seconds*1000
+        if name not in self.stages:
+            self.stages[name]=MetricSeries()
+            self.stage_spikes[name]=[]
+        metric=self.stages[name]
+        metric.add(value)
+        heap=self.stage_spikes[name]
+        item=(value,metric.count,index)
+        if len(heap)<MAX_SPIKES: heapq.heappush(heap,item)
+        elif item>heap[0]: heapq.heapreplace(heap,item)
     def begin(self,now):
         self.zero=now
         self.cpu_last=cpu_snapshot()
@@ -118,6 +132,8 @@ class TimingMonitor:
         return {"schema_version":1,"render_mode":self.render_mode,"pacing":self.pacing,
                 "chunk_ms":self.chunk_ms,"render":self.render,"columns":self.columns,
                 "chunks":rows,"cpu":self.cpu,"truncated":self.truncated,
+                "stage_metrics":{k:v.report() for k,v in self.stages.items()},
+                "stage_spikes":{k:[{"ms":round(v,3),"chunk":i,"source_ms":i*self.chunk_ms} for v,_,i in sorted(h,reverse=True)] for k,h in self.stage_spikes.items()},
                 "summary":{"chunks":self.count,"trace_chunks":len(rows),"max_commit_ms":metrics['commit_ms']['max'] or 0,
                            "max_commit_gap_ms":metrics['commit_gap_ms']['max'] or 0,
                            "max_generator_ms":metrics['generator_ms']['max'] or 0,
