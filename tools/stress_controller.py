@@ -8,6 +8,7 @@ import time
 import uuid
 from pathlib import Path
 from opensurround.stress import StressConfig, run_stress
+from opensurround.network_model import NetworkConfig, simulate
 from system_energy import read_live, test_energy
 
 class StressController:
@@ -20,7 +21,11 @@ class StressController:
         self.result = None
 
     def start(self, data):
-        config = StressConfig(**{k:data[k] for k in ("seconds","channels","buffer_ms","delay_ms","delay_every") if k in data})
+        mode = data.get("mode","local")
+        if mode not in ("local","network"):
+            raise ValueError("Invalid benchmark mode")
+        cls = NetworkConfig if mode=="network" else StressConfig
+        config = cls(**{k:data[k] for k in cls.__dataclass_fields__ if k in data and k!="chunk_ms"})
         with self.lock:
             if self.active:
                 raise RuntimeError("Stress test already running")
@@ -37,7 +42,8 @@ class StressController:
             with self.lock:
                 self.latest = dict(point)
         try:
-            result = asyncio.run(run_stress(config,progress,self.cancel.is_set))
+            result = simulate(config,progress,self.cancel.is_set) if isinstance(config,NetworkConfig) else asyncio.run(run_stress(config,progress,self.cancel.is_set))
+            result["mode"] = "network" if isinstance(config,NetworkConfig) else "local"
             result.update(config=dataclasses.asdict(config),started=started,finished=time.time(),system_energy=test_energy(before,read_live()))
             self.directory.mkdir(parents=True,exist_ok=True)
             target = self.directory/(uuid.uuid4().hex+".json")
@@ -69,7 +75,7 @@ class StressController:
             try:
                 if path.stat().st_size>2_000_000: continue
                 d=json.loads(path.read_text())
-                rows.append({k:d.get(k) for k in ("state","qualified","config","max_slip_ms","system_energy","finished")} | {"id":path.stem})
+                rows.append({k:d.get(k) for k in ("state","qualified","mode","config","max_slip_ms","max_skew_ms","system_energy","finished")} | {"id":path.stem})
             except (OSError,ValueError):
                 continue
         return rows
