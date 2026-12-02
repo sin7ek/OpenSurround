@@ -121,10 +121,10 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
                 row["ready_before_playback"]=client.is_time_synchronized()
             if pattern=="tone":
                 await engine.reconcile()
-                engine.task=asyncio.create_task(engine.play(1,0,render_mode=render_mode,pacing="anchored",tuning=tuning))
+                engine.task=asyncio.create_task(engine.play(1,0,render_mode=render_mode,pacing="anchored",tuning=tuning,master_timeline=True))
             else:
                 await engine.reconcile()
-                engine.task=asyncio.create_task(engine.play(1,None,render_mode=render_mode,pacing="anchored",source=protocol_pcm(seconds),prerender_budget_mib=prerender_budget_mib,tuning=tuning))
+                engine.task=asyncio.create_task(engine.play(1,None,render_mode=render_mode,pacing="anchored",source=protocol_pcm(seconds),prerender_budget_mib=prerender_budget_mib,tuning=tuning,master_timeline=True))
             async with asyncio.timeout(seconds+120):
                 while not engine.task.done():
                     if progress:
@@ -142,7 +142,7 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
             qualified=engine.result.get("state")=="completed" and all(r["frames"]==expected_frames and r["bytes"]==expected_frames*4 and r["chunks"]==r["callbacks"] and r["stream_starts"]==1 and not r["timestamp_errors"] and not r["format_errors"] and not r["callback_error"] for r in rows) and (all(r["pcm_match"] for r in rows) if expected is not None else rows[0]["nonzero_chunks"]>0 and all(not r["nonzero_chunks"] for r in rows[1:]))
             timing={k:v for k,v in (engine.timing or {}).items() if k not in ("chunks","cpu_samples","cpu")}
             return {"qualified":qualified,"timestamp_tolerance_us":TIMESTAMP_TOLERANCE_US,"engine":engine.result,"endpoints":rows,"render_mode":render_mode,
-                    "elapsed_s":time.monotonic()-started,"source_seconds":seconds,"pattern":pattern,"pipeline_tuning":asdict(tuning),"effective_prefill_ms":((tuning.producer_prefill_ms+19)//20)*20 if render_mode=="buffered" else None,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
+                    "elapsed_s":time.monotonic()-started,"source_seconds":seconds,"pattern":pattern,"timeline_mode":"explicit","pipeline_tuning":asdict(tuning),"effective_prefill_ms":((tuning.producer_prefill_ms+19)//20)*20 if render_mode=="buffered" else None,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
                     "scope":"authenticated SDK over localhost; no Wi-Fi, sound output or hardware clock validation"}
         finally:
             await engine.stop()
