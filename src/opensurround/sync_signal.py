@@ -85,7 +85,7 @@ FIT_SLOT = 3*RATE
 
 def fit_probe(channel, cycle, level="legacy"):
     """Unique code per cycle prevents a delayed pulse being assigned to its neighbour."""
-    if channel not in CHANNELS or level not in PEAK_LEVELS or not 0 <= cycle < MAX_CYCLES:
+    if channel not in range(8) or level not in PEAK_LEVELS or not 0 <= cycle < MAX_CYCLES:
         raise ValueError("Invalid DeviceFit probe")
     n=9600
     x=np.random.default_rng(62500+channel*MAX_CYCLES+cycle).standard_normal(n)
@@ -104,6 +104,48 @@ def fit_pcm(cycles, channel, chunk_frames, level="legacy"):
         frames=np.zeros((FIT_SLOT,8),dtype="<i2")
         x=fit_probe(channel,cycle,level)
         frames[:len(x),channel]=x
+        pending+=frames.tobytes()
+        end=len(pending)//size*size
+        for offset in range(0,end,size):
+            yield pending[offset:offset+size]
+        pending=pending[end:]
+    if pending:
+        yield pending.ljust(size,b"\0")
+
+FIT_MODES = ("left","right","alternating","simultaneous","continuous")
+
+def stereo_schedule(pair, mode):
+    if len(pair)!=2 or len(set(pair))!=2 or any(type(c) is not int or c not in range(8) for c in pair):
+        raise ValueError("Select a stereo endpoint")
+    if mode not in FIT_MODES:
+        raise ValueError("Invalid stereo test mode")
+    left,right=pair
+    if mode=="left": return [(left,0)]
+    if mode=="right": return [(right,0)]
+    return [(left,0),(right,RATE if mode=="alternating" else 0)]
+
+def stereo_fit_pcm(cycles,pair,mode,chunk_frames,level="legacy"):
+    """Three-second cycles, unique codes on each physical output."""
+    if type(cycles) is not int or not 5<=cycles<=MAX_CYCLES:
+        raise ValueError("DeviceFit requires 5–20 cycles")
+    schedule=stereo_schedule(pair,mode)
+    size=chunk_frames*16
+    pending=b""
+    rng=np.random.default_rng(9987)
+    for cycle in range(cycles):
+        frames=np.zeros((FIT_SLOT,8),dtype="<i2")
+        if mode=="continuous":
+            # Low-level continuous band-limited bed, with probe windows replacing it.
+            for ch,_ in schedule:
+                x=rng.standard_normal(FIT_SLOT)
+                spec=np.fft.rfft(x)
+                freq=np.fft.rfftfreq(FIT_SLOT,1/RATE)
+                spec[(freq<700)|(freq>6500)]=0
+                x=np.fft.irfft(spec,n=FIT_SLOT)
+                frames[:,ch]=np.rint(.25*PEAK_LEVELS[level]*x/np.max(np.abs(x))).astype("<i2")
+        for ch,offset in schedule:
+            x=fit_probe(ch,cycle,level)
+            frames[offset:offset+len(x),ch]=x
         pending+=frames.tobytes()
         end=len(pending)//size*size
         for offset in range(0,end,size):
