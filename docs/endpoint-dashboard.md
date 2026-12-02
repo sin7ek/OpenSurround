@@ -19,3 +19,20 @@ bash tools/install_dashboard_service.sh 192.168.1.158
 ```
 
 The installer creates a private password file at ~/.config/opensurround/dashboard.password (mode 0600), enables user lingering via sudo loginctl, and installs an enabled systemd user unit. Existing passwords are retained on reinstall. The dashboard starts at boot, survives logout, and restarts after failure. The chosen LAN IP must remain assigned to the NUC. To upgrade after git pull: systemctl --user restart opensurround-dashboard.service. To inspect: journalctl --user -u opensurround-dashboard.service -n 50. To disable: systemctl --user disable --now opensurround-dashboard.service. To change the password, stop the unit, edit the private file without exposing it in shell history, and restart. No broad sudo rights are added. Wi-Fi monitoring and DeviceFit can use an optional exact-command sudoers rule for iw dev wlp2s0 station dump.
+
+
+## Hardware Health and appearance (December 2026)
+
+The dashboard has separate hash-navigation views and browser-local appearance settings (four navigation positions, two UI fonts, two mono fonts, four CSS backgrounds, density and content width). Optional fonts are installed with `bash tools/install_dashboard_fonts.sh`.
+
+The optional root-owned energy sampler writes live telemetry every five seconds and hardware history approximately every 15 seconds. The SMART timer samples every five minutes; no self-tests or privileged SMART commands are exposed via HTTP. Install or refresh the root-owned sampler after reviewing the branch:
+
+```sh
+bash tools/install_energy_service.sh
+sudo systemctl start opensurround-storage.service
+systemctl --user restart opensurround-dashboard.service
+```
+
+For first-time SMART installation, install smartmontools and run `bash tools/install_storage_service.sh` instead of starting the existing service. Stop audio first. The dashboard updater does not replace the root-owned sampler.
+
+Hardware Health history uses the existing SQLite database with additive tables, 30-day hardware/SMART retention and unchanged eight-day energy retention. History begins at installation; no backfill. SMART trends compare stable hashed disk identities, not device paths. Missing identities are not trended. Historical counters are not proof of current data loss. Throttle counters are cumulative and may be absent. Benchmark overlays use recorded run windows, and JSON exports include sampled host minimum/mean/maximum/count per metric. These are not realtime audio-thread measurements.
