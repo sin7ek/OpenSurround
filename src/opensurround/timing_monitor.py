@@ -7,12 +7,12 @@ import math
 MAX_PCM_BYTES = 256 * 1024 * 1024
 MAX_ROWS = 60000
 
-def render_pcm(generator):
+def render_pcm(generator, max_bytes=MAX_PCM_BYTES):
     chunks=[]
     size=0
     for raw in generator:
         size+=len(raw)
-        if size>MAX_PCM_BYTES:
+        if size>max_bytes:
             raise ValueError("Pre-render exceeds memory budget")
         chunks.append(raw)
     return chunks
