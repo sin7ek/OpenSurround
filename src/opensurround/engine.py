@@ -272,7 +272,12 @@ class Engine:
                 raise RuntimeError("Playback group ended during preparation")
             stream = group.start_stream(channel_resolver=lambda cid: self.channels[cid])
             if master_timeline:
-                timeline=MasterTimeline(self.server.clock,rate,self.config.buffer_lead_ms)
+                if tuning and tuning.sdk_warmup:
+                    warm_start=loop.time()
+                    await asyncio.to_thread(__import__,"av")
+                    monitor.render["sdk_import_warmup_ms"]=round((loop.time()-warm_start)*1000,3)
+                timeline=MasterTimeline(self.server.clock,rate,self.config.buffer_lead_ms,
+                    minimum_lead_us=(tuning.minimum_lead_ms if tuning else 50)*1000)
                 guard=TimestampGuard(self.config.chunk_ms)
             monitor.begin(loop.time())
             nominal_origin=None
@@ -284,7 +289,14 @@ class Engine:
                 actual=loop.time()-started
                 monitor.stage("scheduler_requested_sleep_ms",delay,index)
                 monitor.stage("scheduler_wakeup_overrun_ms",max(0,actual-delay),index)
+            capture_origin_us=None
             while True:
+                if timeline is not None and tuning and tuning.realtime_capture:
+                    if capture_origin_us is None:
+                        capture_origin_us=self.server.clock.now_us()
+                        timeline.origin_us=capture_origin_us+timeline.lead_us
+                    capture_due=capture_origin_us+(count+1)*self.config.chunk_ms*1000
+                    await asyncio.sleep(max(0,(capture_due-self.server.clock.now_us())/1_000_000))
                 generate_start=loop.time()
                 if producer is not None:
                     item=await producer.take(self.config.chunk_ms/1000)
@@ -342,14 +354,18 @@ class Engine:
                     sdk_begin=loop.time()
                     timestamp=await stream.commit_audio(play_start_us=expected)
                     sdk_end=loop.time()
+                    # Capture even the SDK call that triggers a post-commit deadline failure.
+                    monitor.stage('sdk_commit_ms',sdk_end-sdk_begin,count)
+                    monitor.stage('total_dispatch_ms',sdk_end-begin,count)
                     timeline.accept(expected,timestamp,chunk_frames)
                 else:
                     sdk_begin=loop.time()
                     timestamp=await stream.commit_audio()
                     sdk_end=loop.time()
                 end=loop.time()
-                monitor.stage('sdk_commit_ms',sdk_end-sdk_begin,count)
-                monitor.stage('total_dispatch_ms',end-begin,count)
+                if timeline is None:
+                    monitor.stage('sdk_commit_ms',sdk_end-sdk_begin,count)
+                    monitor.stage('total_dispatch_ms',end-begin,count)
                 if timeline is not None:
                     # Signed deviation from target lead at handoff, in SDK clock domain.
                     slip=(timeline.lead_us-(expected-self.server.clock.now_us()))/1_000_000
@@ -362,7 +378,8 @@ class Engine:
                 if guard is not None:guard.observe(timestamp,chunk=count,preroll_chunks=preroll,commit_ms=round((sdk_end-sdk_begin)*1000,3))
                 count += 1
                 if timeline is not None:
-                    await measured_sleep(timeline.delay(),count-1)
+                    if not (tuning and tuning.realtime_capture):
+                        await measured_sleep(timeline.delay(),count-1)
                     continue
                 if count <= preroll:
                     continue
