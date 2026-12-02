@@ -17,7 +17,7 @@ import numpy as np
 from aiosendspin.server import AudioFormat
 
 from .config import load_config
-from .sync_signal import sync_pcm, level_pcm, fit_pcm, CHANNELS, PEAK_LEVELS, MAX_CYCLES
+from .sync_signal import sync_pcm, level_pcm, fit_pcm, stereo_fit_pcm, stereo_schedule, CHANNELS, PEAK_LEVELS, MAX_CYCLES
 from .routing import gain_int16, split_int16_interleaved
 from .server import create_server, _approve_encrypted_client, _make_feeder
 
@@ -148,10 +148,23 @@ class Engine:
             self.config = replace(self.config, endpoints=tuple(replace(ep,gain_db=float(gains[ep.match_client_id])) for ep in self.config.endpoints))
             return self.status()
 
-    async def start(self, cycles=2, channel=None, mode="tone", level="legacy"):
+    async def start(self, cycles=2, channel=None, mode="tone", level="legacy", endpoint=None, fit_mode="left", broadband_ack=False):
+        pair=None
+        if mode=="stereo_fit":
+            selected=[ep for ep in self.config.endpoints if ep.match_client_id==endpoint]
+            if len(selected)!=1 or len(selected[0].source_channels)!=2:
+                raise ValueError("Select a registered stereo endpoint")
+            pair=selected[0].source_channels
+            schedule=stereo_schedule(pair,fit_mode)
+            if type(cycles) is not int or not 5<=cycles<=MAX_CYCLES or channel is not None:
+                raise ValueError("Stereo DeviceFit requires 5–20 cycles")
+            if any(sum(c in ep.source_channels for ep in self.config.endpoints)!=1 for c,_ in schedule):
+                raise ValueError("Physical outputs must be uniquely routed")
+            if any(c==3 for c,_ in schedule) and broadband_ack is not True:
+                raise ValueError("Disconnect LFE subwoofer and confirm full-range test output")
         if not isinstance(level,str) or level not in PEAK_LEVELS:
             raise ValueError("Invalid probe level")
-        if mode not in ("tone", "sync", "level", "fit"):
+        if mode not in ("tone", "sync", "level", "fit", "stereo_fit"):
             raise ValueError("Invalid test mode")
         if mode in ("sync","level") and (type(cycles) is not int or not 2 <= cycles <= MAX_CYCLES or channel is not None):
             raise ValueError("Invalid synchronization test")
@@ -178,12 +191,16 @@ class Engine:
                 available = [ch for ep in self.config.endpoints if ep.match_client_id in self.connected() for ch in ep.source_channels]
                 if any(available.count(ch) != 1 for ch in CHANNELS):
                     raise RuntimeError("Synchronization requires all seven uniquely routed non-LFE channels online")
+            if mode=="stereo_fit" and endpoint not in self.connected():
+                raise RuntimeError("Selected stereo endpoint is offline")
             if mode == "fit" and sum(channel in ep.source_channels for ep in self.config.endpoints)!=1:
                 raise ValueError("DeviceFit channel must be uniquely routed")
             self.started = time.time()
             self.result = None
             self.test = {"cycles": cycles, "channel": channel, "mode":mode, "level":level}
-            self.task = asyncio.create_task(self.play(cycles, channel, mode, level))
+            if mode=="stereo_fit":
+                self.test.update(endpoint=endpoint,fit_mode=fit_mode,pair=list(pair))
+            self.task = asyncio.create_task(self.play(cycles, channel, mode, level, pair, fit_mode, endpoint))
             return self.status()
 
     async def stop(self):
@@ -193,7 +210,7 @@ class Engine:
                 await asyncio.gather(self.task, return_exceptions=True)
             return self.status()
 
-    async def play(self, cycles, channel, mode="tone", level="legacy"):
+    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None):
         group = self.group
         stream = None
         try:
@@ -216,12 +233,15 @@ class Engine:
             pace = None
             count = 0
             next_reconcile = 0.0
-            generator = (fit_pcm(cycles, channel, chunk_frames, level) if mode == "fit" else
+            generator = (stereo_fit_pcm(cycles,pair,fit_mode,chunk_frames,level) if mode=="stereo_fit" else
+                         fit_pcm(cycles, channel, chunk_frames, level) if mode == "fit" else
                          level_pcm(cycles, chunk_frames, level) if mode == "level" else
                          sync_pcm(cycles, chunk_frames, level) if mode == "sync" else test_pcm(cycles, channel, chunk_frames))
             for raw in generator:
                 if loop.time() >= next_reconcile:
                     await self.reconcile()
+                    if mode=="stereo_fit" and endpoint not in self.connected():
+                        raise RuntimeError("Stereo DeviceFit endpoint disconnected")
                     if mode == "fit" and not any(ep.match_client_id in self.connected() and channel in ep.source_channels for ep in self.config.endpoints):
                         raise RuntimeError("DeviceFit endpoint disconnected")
                     if mode in ("sync","level") and any(ep.match_client_id not in self.connected() for ep in self.config.endpoints if any(ch in CHANNELS for ch in ep.source_channels)):
@@ -319,7 +339,7 @@ async def serve(config_path, socket_path):
             if action == "status":
                 response = engine.status()
             elif action == "start":
-                response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"), data.get("level","legacy"))
+                response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"), data.get("level","legacy"), data.get("endpoint"), data.get("fit_mode","left"), data.get("broadband_ack",False))
             elif action == "balance":
                 response = await engine.balance(data.get("expected"), data.get("gains"))
             elif action == "settings":
