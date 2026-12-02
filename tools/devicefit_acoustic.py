@@ -109,7 +109,7 @@ def profile(directory):
                     "phase":r.get("fit_phase","unlabelled"),"level":r.get("probe_level","legacy"),
                     "channels":summaries,"preroll_ms":r["engine_start"].get("buffer_lead_ms"),
                     "chunk_ms":r["engine_start"].get("chunk_ms"),"gain_db":ep.get("gain_db"),
-                    "delay_ms":ep.get("delay_ms"),"mic_channel":r.get("mic_channel")})
+                    "delay_ms":ep.get("delay_ms"),"mic_channel":r.get("mic_channel"),"reference_client_id":next((e["client_id"] for e in endpoints if 0 in e["channels"]),None) if purpose=="timing" else None})
         except (OSError,ValueError,TypeError,KeyError,IndexError,ZeroDivisionError):continue
     for d in devices.values():
         states=[m["qualification"] for run in d["runs"] for m in run["channels"]]
@@ -121,13 +121,39 @@ def profile(directory):
             if run["purpose"]!="timing":continue
             for m in run["channels"]:
                 if m["channel"]=="FL" or m["median_ms"] is None:continue
-                key=(m["channel"],run["level"],run["preroll_ms"],run["chunk_ms"],run["gain_db"],run["delay_ms"],run["mic_channel"])
+                key=(m["channel"],run["level"],run["preroll_ms"],run["chunk_ms"],run["gain_db"],run["delay_ms"],run["mic_channel"],run["reference_client_id"])
                 groups.setdefault(key,[]).append(m["median_ms"])
         d["repeatability"]=[{"channel":k[0],"level":k[1],"runs":len(v),"spread_ms":round(max(v)-min(v),3)} for k,v in groups.items() if len(v)>1]
+        d["reboot_comparison"]=reboot_comparison(d["runs"])
     return {"schema_version":1,"thresholds":THRESHOLDS,"devices":list(devices.values()),
             "limitations":"Experimental acoustic evidence; group timing relative to FL, isolated timing relative to microphone clock; no verified boot ID or absolute latency."}
 
 def public_profile(data):
     # Remove local identities, names, run IDs and exact timestamps for sharing.
     return {**data,"devices":[{"device":f"Endpoint {i+1}","qualification":d["qualification"],
-        "repeatability":d["repeatability"],"runs":[{k:v for k,v in r.items() if k not in ("id","started")} for r in d["runs"]]} for i,d in enumerate(data["devices"])]}
+        "repeatability":d["repeatability"],"reboot_comparison":d.get("reboot_comparison",[]),"runs":[{k:v for k,v in r.items() if k not in ("id","started","reference_client_id")} for r in d["runs"]]} for i,d in enumerate(data["devices"])]}
+
+def reboot_comparison(runs):
+    """Compare matched isolated tests labelled manually before/after reboot."""
+    groups={}
+    for run in runs:
+        if run["purpose"]!="fit" or run["phase"] not in ("before_reboot","after_reboot"):
+            continue
+        for m in run["channels"]:
+            key=(m["channel"],run["level"],run["preroll_ms"],run["chunk_ms"],
+                 run["gain_db"],run["delay_ms"],run["mic_channel"],m["expected"])
+            groups.setdefault(key,{}).setdefault(run["phase"],[]).append((run["started"],m))
+    result=[]
+    for key,phases in groups.items():
+        before=phases.get("before_reboot",[])
+        after=phases.get("after_reboot",[])
+        pairs=[(a,b) for a in before for b in after if a[0]<b[0]]
+        if not pairs:continue
+        a,b=min(pairs,key=lambda p:p[1][0]-p[0][0])
+        metrics={}
+        for name in ("jitter_ms","drift_ms_per_min","range_ms","estimated_snr_db"):
+            x,y=a[1].get(name),b[1].get(name)
+            metrics[name]={"before":x,"after":y,"change":round(y-x,4) if x is not None and y is not None else None}
+        result.append({"channel":key[0],"level":key[1],"cycles":key[-1],
+                       "before":a[1]["qualification"],"after":b[1]["qualification"],"metrics":metrics})
+    return result
