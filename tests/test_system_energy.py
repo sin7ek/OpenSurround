@@ -77,3 +77,52 @@ def test_thermal_discovery_and_cpu_selection(tmp_path):
     rows=thermal_sensors(tmp_path)
     assert len(rows)==2
     assert cpu_temperature(rows)==48
+
+
+from system_energy import resource_rates, throttle_increases, low_load_baseline, service_counters, disk_counters
+
+def test_resource_rates_and_reset():
+    a={"service":{"name":"engine","identity":1,"usage_usec":1000000,"memory_bytes":100}}
+    b={"service":{"name":"engine","identity":1,"usage_usec":3500000,"memory_bytes":200}}
+    assert resource_rates(a,b,5)["service"]["cpu_one_core_pct"]==50
+    assert resource_rates(a,b,5)["service"]["memory_bytes"]==200
+    assert resource_rates(a,{"service":{**b["service"],"identity":2}},5)["service"]["cpu_one_core_pct"] is None
+    assert resource_rates(b,a,5)["service"]["cpu_one_core_pct"] is None
+    assert resource_rates(a,b,60)["service"]["cpu_one_core_pct"] is None
+
+def test_disk_rates():
+    a={"sda":dict(identity=1,reads=10,read_sectors=100,read_ms=30,writes=5,write_sectors=50,write_ms=20,busy_ms=100)}
+    b={"sda":dict(identity=1,reads=12,read_sectors=120,read_ms=36,writes=5,write_sectors=50,write_ms=20,busy_ms=150)}
+    row=resource_rates(a,b,5)["sda"]
+    assert row["read_bytes_s"]==2048
+    assert row["read_latency_ms"]==3
+    assert row["write_latency_ms"] is None
+    assert row["busy_pct"]==1
+
+def test_throttle_increases():
+    assert throttle_increases({"core":5,"reset":8},{"core":7,"reset":0,"new":8})=={"core":2}
+
+def test_low_load_baseline(tmp_path):
+    p=tmp_path/"energy.sqlite"
+    db=open_db(p)
+    for i in range(20):
+        ts=1000+i*15
+        db.execute("INSERT INTO history VALUES (?,?,?)",(ts,0.8,0.2))
+        record_hardware(db,{"timestamp":ts,"cpu_percent":5},{})
+    db.execute("INSERT INTO history VALUES (?,?,?)",(1400,4,.5))
+    record_hardware(db,{"timestamp":1400,"cpu_percent":90},{})
+    db.commit()
+    assert low_load_baseline(p,1400)["mean_w"]==pytest.approx(.8)
+    db.close()
+    assert not low_load_baseline(tmp_path/"missing.sqlite",1400)["available"]
+
+def test_resource_discovery(tmp_path):
+    p=tmp_path/"system.slice"/"opensurround-energy.service"
+    p.mkdir(parents=True)
+    (p/"cpu.stat").write_text("usage_usec 123\nuser_usec 100\n")
+    (p/"memory.current").write_text("4096")
+    assert next(iter(service_counters(tmp_path).values()))["memory_bytes"]==4096
+    disk=tmp_path/"sda"
+    disk.mkdir()
+    (disk/"stat").write_text("1 0 2 3 4 0 5 6 0 7 8")
+    assert disk_counters(tmp_path)["sda"]["busy_ms"]==7
