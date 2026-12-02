@@ -271,18 +271,30 @@ class Engine:
             monitor.begin(loop.time())
             nominal_origin=None
             iterator=iter(generator) if producer is None else None
+            async def measured_sleep(delay,index):
+                started=loop.time()
+                await asyncio.sleep(delay)
+                actual=loop.time()-started
+                monitor.stage("scheduler_requested_sleep_ms",delay,index)
+                monitor.stage("scheduler_wakeup_overrun_ms",max(0,actual-delay),index)
             while True:
                 generate_start=loop.time()
                 if producer is not None:
                     item=await producer.take(self.config.chunk_ms/1000)
                     if item is None:break
                     raw,ready=item
+                    acquired=loop.time()
+                    monitor.stage('buffer_take_ms',acquired-generate_start,count)
+                    monitor.stage('buffer_residence_ms',max(0,acquired-ready),count)
                 else:
                     try:
                         raw=next(iterator)
                     except StopIteration:
                         break
                     ready=loop.time()
+                    acquired=ready
+                    monitor.stage('source_next_ms',ready-generate_start,count)
+                reconcile_start=loop.time()
                 if loop.time() >= next_reconcile:
                     await self.reconcile()
                     if mode=="stereo_fit" and endpoint not in self.connected():
@@ -292,9 +304,13 @@ class Engine:
                     if mode in ("sync","level") and any(ep.match_client_id not in self.connected() for ep in self.config.endpoints if any(ch in CHANNELS for ch in ep.source_channels)):
                         raise RuntimeError("Endpoint disconnected during synchronization")
                     next_reconcile = loop.time() + 0.25
+                    monitor.stage('reconcile_ms',loop.time()-reconcile_start,count)
                 if stream.is_stopped or not group.clients:
                     raise RuntimeError("Playback group ended")
+                routing_start=loop.time()
                 split = split_int16_interleaved(raw, 8, routes)
+                monitor.stage('routing_ms',loop.time()-routing_start,count)
+                prepare_start=loop.time()
                 for ep in self.config.endpoints:
                     feeder = feeders[ep.name]
                     feeder.feed(gain_int16(split[ep.name], ep.gain_db))
@@ -303,33 +319,35 @@ class Engine:
                         stream.prepare_audio(chunk, fmts[ep.name],
                                              channel_id=self.channels[ep.match_client_id])
                 prepared=loop.time()
+                monitor.stage('feeder_and_sdk_prepare_ms',prepared-prepare_start,count)
                 begin=loop.time()
                 timestamp=await stream.commit_audio()
                 end=loop.time()
+                monitor.stage('sdk_commit_ms',end-begin,count)
                 if count==preroll:
                     nominal_origin=end
                 nominal_due=nominal_origin+(count-preroll)*self.config.chunk_ms/1000 if nominal_origin is not None else None
-                monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((loop.time()-generate_start)*1000,3) if producer is not None else round((ready-generate_start)*1000,3))
+                monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((acquired-generate_start)*1000,3))
                 if guard is not None:guard.observe(timestamp)
                 count += 1
                 if count <= preroll:
                     continue
                 if scheduler is not None:
-                    await asyncio.sleep(scheduler.delay(count-preroll,loop.time()))
+                    await measured_sleep(scheduler.delay(count-preroll,loop.time()),count-1)
                     continue
                 if pace is None:
                     pace = loop.time()
                 due = pace + (count-preroll)*self.config.chunk_ms/1000
                 now = loop.time()
                 if due > now:
-                    await asyncio.sleep(due-now)
+                    await measured_sleep(due-now,count-1)
                 elif pacing=="legacy":
                     pace = now-(count-preroll)*self.config.chunk_ms/1000
                 else:
                     # Do not let an unbounded catch-up burst overfill clients.
                     if now-due>self.config.buffer_lead_ms/1000:
                         raise RuntimeError("Anchored pacing exceeded preroll budget")
-                    await asyncio.sleep(0)
+                    await measured_sleep(0,count-1)
             for ep in self.config.endpoints:
                 chunk = feeders[ep.name].pull_final()
                 if chunk is not None:
