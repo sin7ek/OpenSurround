@@ -46,10 +46,18 @@ async def run_loopback(endpoints=4, render_mode="prerender"):
                 await store.store_record(ClientPairingRecord(psk_id=psk_id_for(psk),psk=psk,server_id=server.id))
                 client=SendspinClient(identity=identity,client_name=f"virtual-{i}",roles=[Roles.PLAYER],pairing_store=store,
                     player_support=ClientHelloPlayerSupport(supported_formats=[SupportedAudioFormat(codec=AudioCodec.PCM,channels=2,sample_rate=48000,bit_depth=16)],buffer_capacity=1_000_000))
-                row={"endpoint":i+1,"chunks":0,"bytes":0,"timestamp_errors":0,"nonzero_chunks":0,"last_end":None,"frames":0,"format_errors":0}
+                row={"endpoint":i+1,"chunks":0,"bytes":0,"timestamp_errors":0,"nonzero_chunks":0,"last_end":None,"frames":0,"format_errors":0,"callbacks":0,"stream_starts":0,"callback_error":None}
                 rows.append(row)
                 def receive(ts,payload,fmt,send_ahead,row=row,digest=digests[i]):
-                    if (fmt.channels,fmt.bit_depth,fmt.sample_rate)!=(2,16,48000) or len(payload)%4:
+                    row["callbacks"]+=1
+                    try:
+                        pcm=fmt.pcm_format
+                        valid=fmt.codec==AudioCodec.PCM and (pcm.channels,pcm.bit_depth,pcm.sample_rate)==(2,16,48000) and len(payload)%4==0
+                    except Exception as exc:
+                        row["callback_error"]=repr(exc)
+                        row["format_errors"]+=1
+                        return
+                    if not valid:
                         row["format_errors"]+=1
                         return
                     frames=len(payload)//4
@@ -62,11 +70,20 @@ async def run_loopback(endpoints=4, render_mode="prerender"):
                     row["bytes"]+=len(payload)
                     row["nonzero_chunks"]+=bool(any(payload))
                 client.add_audio_chunk_listener(receive)
+                def stream_start(*args,row=row):
+                    row["stream_starts"]+=1
+                client.add_stream_start_listener(stream_start)
                 clients.append(client)
                 await asyncio.wait_for(client.connect(f"ws://127.0.0.1:{port}{SendspinServer.API_PATH}"),10)
-            async with asyncio.timeout(10):
-                while len(engine.connected())!=endpoints:
+                await client.send_player_state(available=True,volume=100,muted=False)
+            async with asyncio.timeout(20):
+                while True:
+                    connected=engine.connected()
+                    if len(connected)==endpoints and all(c.available and not c.awaits_role_state("player") for c in connected.values()) and all(c.is_time_synchronized() for c in clients):
+                        break
                     await asyncio.sleep(.05)
+            for row,client in zip(rows,clients):
+                row["ready_before_playback"]=client.is_time_synchronized()
             await engine.start(cycles=1,channel=0,render_mode=render_mode,pacing="anchored")
             await asyncio.wait_for(engine.task,20)
             # Only endpoint 1 should receive the channel-0 tone; others receive silence.
