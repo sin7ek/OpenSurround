@@ -18,6 +18,7 @@ from aiosendspin.server import AudioFormat
 
 from .config import load_config
 from .sync_signal import sync_pcm, level_pcm, fit_pcm, stereo_fit_pcm, stereo_schedule, CHANNELS, PEAK_LEVELS, MAX_CYCLES
+from .timing_monitor import TimingMonitor, render_pcm, cpu_snapshot, cpu_delta
 from .routing import gain_int16, split_int16_interleaved
 from .server import create_server, _approve_encrypted_client, _make_feeder
 
@@ -45,6 +46,7 @@ class Engine:
         self.result = None
         self.started = None
         self.test = None
+        self.timing = None
 
     def connected(self):
         return {str(c.client_id): c for c in self.server.connected_clients
@@ -148,7 +150,9 @@ class Engine:
             self.config = replace(self.config, endpoints=tuple(replace(ep,gain_db=float(gains[ep.match_client_id])) for ep in self.config.endpoints))
             return self.status()
 
-    async def start(self, cycles=2, channel=None, mode="tone", level="legacy", endpoint=None, fit_mode="left", broadband_ack=False):
+    async def start(self, cycles=2, channel=None, mode="tone", level="legacy", endpoint=None, fit_mode="left", broadband_ack=False, render_mode="prerender", pacing="legacy"):
+        if render_mode not in ("prerender","live") or pacing not in ("legacy","anchored"):
+            raise ValueError("Invalid timing experiment")
         pair=None
         if mode=="stereo_fit":
             selected=[ep for ep in self.config.endpoints if ep.match_client_id==endpoint]
@@ -197,10 +201,12 @@ class Engine:
                 raise ValueError("DeviceFit channel must be uniquely routed")
             self.started = time.time()
             self.result = None
+            self.timing = None
             self.test = {"cycles": cycles, "channel": channel, "mode":mode, "level":level}
             if mode=="stereo_fit":
                 self.test.update(endpoint=endpoint,fit_mode=fit_mode,pair=list(pair))
-            self.task = asyncio.create_task(self.play(cycles, channel, mode, level, pair, fit_mode, endpoint))
+            self.test.update(render_mode=render_mode,pacing=pacing)
+            self.task = asyncio.create_task(self.play(cycles, channel, mode, level, pair, fit_mode, endpoint, render_mode, pacing))
             return self.status()
 
     async def stop(self):
@@ -210,9 +216,10 @@ class Engine:
                 await asyncio.gather(self.task, return_exceptions=True)
             return self.status()
 
-    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None):
+    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy"):
         group = self.group
         stream = None
+        monitor = TimingMonitor(self.config.chunk_ms,render_mode,pacing)
         try:
             # Generate bounded PCM on demand; no temporary WAV or shell subprocess.
             rate = 48000
@@ -225,7 +232,7 @@ class Engine:
                     for ep in self.config.endpoints}
             feeders = {ep.name: _make_feeder(ep, rate, chunk_frames)
                        for ep in self.config.endpoints}
-            stream = group.start_stream(channel_resolver=lambda cid: self.channels[cid])
+
             # All configured channels are committed, even for missing endpoints,
             # so late joiners have a timeline and a PCM cache.
             loop = asyncio.get_running_loop()
@@ -237,7 +244,19 @@ class Engine:
                          fit_pcm(cycles, channel, chunk_frames, level) if mode == "fit" else
                          level_pcm(cycles, chunk_frames, level) if mode == "level" else
                          sync_pcm(cycles, chunk_frames, level) if mode == "sync" else test_pcm(cycles, channel, chunk_frames))
+            if render_mode=="prerender":
+                before=cpu_snapshot()
+                generator=await asyncio.to_thread(render_pcm,generator)
+                after=cpu_snapshot()
+                monitor.render={"duration_ms":round((after[0]-before[0])*1000,3),"bytes":sum(map(len,generator)),**cpu_delta(before,after)}
+            await self.reconcile()
+            if not group.clients:
+                raise RuntimeError("Playback group ended during preparation")
+            stream = group.start_stream(channel_resolver=lambda cid: self.channels[cid])
+            monitor.begin(loop.time())
+            nominal_origin=None
             for raw in generator:
+                ready=loop.time()
                 if loop.time() >= next_reconcile:
                     await self.reconcile()
                     if mode=="stereo_fit" and endpoint not in self.connected():
@@ -257,7 +276,14 @@ class Engine:
                     if chunk is not None:
                         stream.prepare_audio(chunk, fmts[ep.name],
                                              channel_id=self.channels[ep.match_client_id])
-                await stream.commit_audio()
+                prepared=loop.time()
+                begin=loop.time()
+                timestamp=await stream.commit_audio()
+                end=loop.time()
+                if count==preroll:
+                    nominal_origin=end
+                nominal_due=nominal_origin+(count-preroll)*self.config.chunk_ms/1000 if nominal_origin is not None else None
+                monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp)
                 count += 1
                 if count <= preroll:
                     continue
@@ -267,8 +293,13 @@ class Engine:
                 now = loop.time()
                 if due > now:
                     await asyncio.sleep(due-now)
-                else:
+                elif pacing=="legacy":
                     pace = now-(count-preroll)*self.config.chunk_ms/1000
+                else:
+                    # Do not let an unbounded catch-up burst overfill clients.
+                    if now-due>self.config.buffer_lead_ms/1000:
+                        raise RuntimeError("Anchored pacing exceeded preroll budget")
+                    await asyncio.sleep(0)
             for ep in self.config.endpoints:
                 chunk = feeders[ep.name].pull_final()
                 if chunk is not None:
@@ -284,6 +315,7 @@ class Engine:
             LOG.exception("Audio test failed")
             self.result = {"state": "failed", "error": str(exc), "finished": time.time()}
         finally:
+            self.timing = monitor.report()
             if stream is not None:
                 await group.stop()
 
@@ -339,7 +371,16 @@ async def serve(config_path, socket_path):
             if action == "status":
                 response = engine.status()
             elif action == "start":
-                response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"), data.get("level","legacy"), data.get("endpoint"), data.get("fit_mode","left"), data.get("broadband_ack",False))
+                response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"), data.get("level","legacy"), data.get("endpoint"), data.get("fit_mode","left"), data.get("broadband_ack",False),data.get("render_mode","prerender"),data.get("pacing","legacy"))
+            elif action == "timing":
+                if engine.started != data.get("started") or engine.timing is None:
+                    raise ValueError("No matching finished timing trace")
+                offset=data.get("offset",0)
+                if type(offset) is not int or offset<0:
+                    raise ValueError("Invalid timing offset")
+                report=engine.timing
+                response={k:v for k,v in report.items() if k!="chunks"} if offset==0 else {}
+                response.update(chunks=report["chunks"][offset:offset+500],total=len(report["chunks"]))
             elif action == "balance":
                 response = await engine.balance(data.get("expected"), data.get("gains"))
             elif action == "settings":
