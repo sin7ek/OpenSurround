@@ -14,6 +14,7 @@ import numpy as np
 from opensurround.sync_signal import RATE, CHANNELS, NAMES, SLOT, CYCLE, VERSION, probe, PEAK_LEVELS, MAX_CYCLES, LEVEL_SLOT, LEVEL_CYCLE, level_noise
 from acoustic_lab import detect, unpack_pcm
 from engine_client import engine_request
+from system_energy import read_live, test_energy
 
 def correlate(signal, template):
     n = len(signal)+len(template)-1
@@ -178,6 +179,7 @@ class SyncLab:
 
     def run(self, device, cycles, mic_channel, before, level, purpose, fit_channel, fit_phase, fit_endpoint, fit_mode, pair, broadband_ack, render_mode, pacing):
         run_id = uuid4().hex
+        energy_before = read_live()
         result = {"id":run_id,"started":time.time(),"cycles":cycles,"mic_channel":mic_channel+1,
                   "analysis_version":3,"purpose":purpose,"probe_level":level,"probe_peak_dbfs":round(20*np.log10(PEAK_LEVELS[level]/32767),2),"probe_version":VERSION,"rate":RATE,"engine_before":before,
                   "state":"failed","render_mode":render_mode,"pacing":pacing}
@@ -301,6 +303,7 @@ class SyncLab:
                 except Exception:
                     result["cleanup_warning"] = "Could not verify playback stopped"
             result["finished"] = time.time()
+            result["system_energy"] = test_energy(energy_before, read_live())
             try:
                 fd,tmp = tempfile.mkstemp(dir=self.directory)
                 try:
