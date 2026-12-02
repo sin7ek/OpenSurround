@@ -73,3 +73,20 @@ def test_recovery_requires_five_consecutive_commits():
         t.accept(ts,ts,960)
         assert (t.report()["recovery"]["elapsed_ms"] is not None)==(i==4)
     assert t.report()["recovery"]["elapsed_ms"]==110
+
+
+@pytest.mark.parametrize("ms",[5,10,20,50])
+def test_experimental_floor(ms):
+    c=Clock()
+    t=MasterTimeline(c,48000,75,ms*1000)
+    ts=t.timestamp()
+    c.now=ts-ms*1000
+    assert t.check(ts,"before")==ms*1000
+    c.now+=1
+    with pytest.raises(RuntimeError,match="deadline"):
+        t.check(ts,"before")
+
+@pytest.mark.parametrize("ms",[5,10,15,20,25,40])
+def test_variable_source_chunks_preserve_pcm(ms):
+    from opensurround.protocol_source import protocol_pcm
+    assert b"".join(protocol_pcm(10,ms*48))==b"".join(protocol_pcm(10))
