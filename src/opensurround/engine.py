@@ -219,7 +219,7 @@ class Engine:
                 await asyncio.gather(self.task, return_exceptions=True)
             return self.status()
 
-    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy"):
+    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy", source=None):
         group = self.group
         stream = None
         producer=None
@@ -250,6 +250,8 @@ class Engine:
                          fit_pcm(cycles, channel, chunk_frames, level) if mode == "fit" else
                          level_pcm(cycles, chunk_frames, level) if mode == "level" else
                          sync_pcm(cycles, chunk_frames, level) if mode == "sync" else test_pcm(cycles, channel, chunk_frames))
+            if source is not None:
+                generator = iter(source)
             if render_mode=="prerender":
                 before=cpu_snapshot()
                 generator=await asyncio.to_thread(render_pcm,generator)
