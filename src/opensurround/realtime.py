@@ -108,19 +108,36 @@ class FixedScheduler:
         return 0
 
 class TimestampGuard:
+    """Strict sender timeline check with bounded startup and failure context."""
     def __init__(self,chunk_ms):
         self.step=chunk_ms*1000
         self.previous=None
         self.checked=0
         self.discontinuities=0
-    def observe(self,value):
-        if type(value) is not int:
+        self.observed=0
+        self.startup=[]
+        self.failure=None
+    def observe(self,value,*,chunk=None,preroll_chunks=None,commit_ms=None):
+        index=self.observed if chunk is None else chunk
+        expected=self.previous+self.step if self.previous is not None else None
+        actual=value if type(value) is int else None
+        event={"chunk":index,"source_ms":index*self.step/1000,
+               "phase":"preroll" if preroll_chunks is not None and index<preroll_chunks else "streaming" if preroll_chunks is not None else "unknown",
+               "previous_us":self.previous,"expected_us":expected,"actual_us":actual,
+               "delta_us":actual-expected if actual is not None and expected is not None else None,
+               "commit_ms":commit_ms}
+        self.observed+=1
+        if len(self.startup)<64:self.startup.append(event)
+        if actual is None:
+            self.failure={**event,"reason":"missing_timestamp","actual_type":type(value).__name__}
             raise RuntimeError("Missing Sendspin timestamp")
-        if self.previous is not None:
+        if expected is not None:
             self.checked+=1
-            if value-self.previous!=self.step:
+            if actual!=expected:
                 self.discontinuities+=1
-                raise RuntimeError("Sendspin timestamp discontinuity")
-        self.previous=value
+                self.failure={**event,"reason":"discontinuity"}
+                raise RuntimeError(f"Sendspin timestamp discontinuity: chunk {index}, expected {expected} us, actual {actual} us, delta {actual-expected:+d} us")
+        self.previous=actual
     def report(self):
-        return {"checked_intervals":self.checked,"discontinuities":self.discontinuities}
+        return {"checked_intervals":self.checked,"discontinuities":self.discontinuities,
+                "step_us":self.step,"observed_chunks":self.observed,"startup":list(self.startup),"failure":self.failure}
