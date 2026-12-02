@@ -29,3 +29,20 @@ def test_percentiles_after_sample_cap(monkeypatch):
     assert r["mean"]==pytest.approx(34.333)
     assert r["p99"] is None
     assert not r["percentiles_complete"]
+
+
+def test_stage_metrics_survive_raw_trace_cap(monkeypatch):
+    monkeypatch.setattr(tm,"MAX_ROWS",1)
+    monkeypatch.setattr(tm,"MAX_SPIKES",2)
+    m=tm.TimingMonitor(20,"buffered","anchored")
+    m.begin(100)
+    for i,delay in enumerate((.001,.002,.050,.003)):
+        m.stage("routing_ms",delay,i)
+        t=100+i*.02
+        m.record(i,t,t,t,t+.001,t,.001,1000+i*20000,1)
+    r=m.report()
+    assert r["stage_metrics"]["routing_ms"]["count"]==4
+    assert r["stage_metrics"]["routing_ms"]["max"]==50
+    assert r["stage_metrics"]["routing_ms"]["p50"]==2.5
+    assert [p["chunk"] for p in r["stage_spikes"]["routing_ms"]]==[2,3]
+    assert len(r["chunks"])==1
