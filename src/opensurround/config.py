@@ -75,6 +75,11 @@ class PipelineTuning:
     catchup_burst: int = 4
     injected_delay_ms: int = 0
     injected_delay_chunk: int = 3
+    experimental_low_latency: bool = False
+    minimum_lead_ms: int = 50
+    pcm_chunk_ms: int = 20
+    sdk_warmup: bool = False
+    realtime_capture: bool = False
 
     def __post_init__(self):
         if any(type(x) is not int for x in (self.producer_buffer_ms,self.producer_prefill_ms,self.send_ahead_ms,self.catchup_burst)):
@@ -84,8 +89,17 @@ class PipelineTuning:
         # Preserve the original 250 ms prefill (rounded up to 260 ms).
         if not 20 <= self.producer_prefill_ms <= self.producer_buffer_ms:
             raise ValueError("Producer prefill must be between 20 ms and buffer capacity")
-        if not 100 <= self.send_ahead_ms <= 3000 or self.send_ahead_ms % 20:
-            raise ValueError("Send-ahead must be 100–3000 ms in steps of 20 ms")
+        if any(type(x) is not bool for x in (self.experimental_low_latency,self.sdk_warmup,self.realtime_capture)):
+            raise ValueError("Experimental flags must be boolean")
+        if type(self.minimum_lead_ms) is not int or type(self.pcm_chunk_ms) is not int:
+            raise ValueError("Timing settings must be integers")
+        if self.experimental_low_latency:
+            if self.minimum_lead_ms not in (5,10,20,50) or self.pcm_chunk_ms not in (5,10,15,20,25,40):
+                raise ValueError("Unsupported experimental timing settings")
+            if not 20<=self.send_ahead_ms<=3000 or self.send_ahead_ms%5 or self.send_ahead_ms<=self.minimum_lead_ms:
+                raise ValueError("Experimental lead must exceed reserve and be 20–3000 ms in 5 ms steps")
+        elif (self.minimum_lead_ms!=50 or self.pcm_chunk_ms!=20 or self.sdk_warmup or self.realtime_capture or not 100<=self.send_ahead_ms<=3000 or self.send_ahead_ms%20):
+            raise ValueError("Standard mode requires 100–3000 ms lead in 20 ms steps; experimental controls require opt-in")
         if type(self.injected_delay_ms) is not int or self.injected_delay_ms not in (0,20,50,100,250,500,1000):
             raise ValueError("Invalid injected delay")
         if type(self.injected_delay_chunk) is not int or not 1<=self.injected_delay_chunk<=179999:
