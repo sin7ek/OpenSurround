@@ -15,6 +15,9 @@ class Monitor:
         self.previous_cpu = None
         self.last = 0
         self.samples = deque(maxlen=200)
+        self.history_cache = None
+        self.history_key = None
+        self.history_at = 0
         with sqlite3.connect(self.path) as db:
             db.execute("CREATE TABLE IF NOT EXISTS tests (id TEXT PRIMARY KEY, ts REAL, result TEXT)")
 
@@ -76,11 +79,18 @@ class Monitor:
             entries.append(("job:"+str(job["started"]), time.time(),
                             {"kind":job["kind"], "state":"completed" if job["exit_code"]==0 else "failed",
                              "exit_code":job["exit_code"], "log":job.get("log")}))
-        with self.lock, sqlite3.connect(self.path) as db:
-            for key, ts, result in entries:
-                db.execute("INSERT OR IGNORE INTO tests VALUES (?,?,?)", (key,ts,json.dumps(result)))
-            db.execute("DELETE FROM tests WHERE id NOT IN (SELECT id FROM tests ORDER BY ts DESC LIMIT 200)")
-            return [{"time":ts, **json.loads(result)} for ts,result in db.execute("SELECT ts,result FROM tests ORDER BY ts DESC LIMIT 30")]
+        keyset = tuple(key for key, _, _ in entries)
+        with self.lock:
+            now = time.monotonic()
+            if self.history_cache is not None and keyset == self.history_key and now-self.history_at < 30:
+                return self.history_cache
+            with sqlite3.connect(self.path) as db:
+                for key, ts, result in entries:
+                    db.execute("INSERT OR IGNORE INTO tests VALUES (?,?,?)", (key,ts,json.dumps(result)))
+                db.execute("DELETE FROM tests WHERE id NOT IN (SELECT id FROM tests ORDER BY ts DESC LIMIT 200)")
+                history = [{"time":ts, **json.loads(result)} for ts,result in db.execute("SELECT ts,result FROM tests ORDER BY ts DESC LIMIT 30")]
+            self.history_cache,self.history_key,self.history_at = history,keyset,now
+            return history
 
     def snapshot(self, status):
         current = self.sample(status)
