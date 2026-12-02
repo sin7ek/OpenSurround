@@ -35,11 +35,13 @@ def channel_samples(start, frames, channel):
     indices=np.arange(start,start+frames,dtype=np.int64)
     return (((indices*(17+channel*6)+channel*997)%4093)-2046).astype("<i2")
 
-def protocol_pcm(seconds,chunk_frames=CHUNK):
+def protocol_pcm(seconds,chunk_frames=CHUNK,channels=8):
+    if type(channels) is not int or channels not in (8,12):
+        raise ValueError('Source supports 8 or 12 channels')
     if type(chunk_frames) is not int or chunk_frames<=0 or int(seconds*RATE)%chunk_frames:
         raise ValueError('Source requires whole positive chunks')
     for start in range(0,int(seconds*RATE),chunk_frames):
-        yield np.column_stack([channel_samples(start,chunk_frames,ch) for ch in range(8)]).astype("<i2",copy=False).tobytes()
+        yield np.column_stack([channel_samples(start,chunk_frames,ch) for ch in range(channels)]).astype("<i2",copy=False).tobytes()
 
 def expected_hashes(seconds,endpoints):
     # Independent stereo assembly, not the production routing implementation.
