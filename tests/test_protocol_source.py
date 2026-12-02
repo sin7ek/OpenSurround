@@ -17,7 +17,16 @@ def test_prerender_budget():
     validate_duration(3600,"buffered")
     with pytest.raises(ValueError):
         validate_duration(900,"prerender")
-    with pytest.raises(ValueError):
-        validate_duration(3600,"all")
+    validate_duration(3600,"all")
+    validate_duration(900,"all")
+    validate_duration(900,"prerender",768)
+    validate_duration(3600,"prerender",3072)
     with pytest.raises(ValueError):
         validate_duration(42,"live")
+
+
+def test_prerender_headroom():
+    from opensurround.protocol_source import prerender_allowed
+    assert prerender_allowed(900,768,2*1024**3)
+    assert not prerender_allowed(900,768,512*1024**2)
+    assert not prerender_allowed(900,256,8*1024**3)
