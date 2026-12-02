@@ -80,3 +80,34 @@ def level_pcm(cycles, chunk_frames, level="legacy"):
         pending = pending[end:]
     if pending:
         yield pending.ljust(size,b"\0")
+
+FIT_SLOT = 3*RATE
+
+def fit_probe(channel, cycle, level="legacy"):
+    """Unique code per cycle prevents a delayed pulse being assigned to its neighbour."""
+    if channel not in CHANNELS or level not in PEAK_LEVELS or not 0 <= cycle < MAX_CYCLES:
+        raise ValueError("Invalid DeviceFit probe")
+    n=9600
+    x=np.random.default_rng(62500+channel*MAX_CYCLES+cycle).standard_normal(n)
+    spectrum=np.fft.rfft(x)
+    f=np.fft.rfftfreq(n,1/RATE)
+    spectrum[(f<700)|(f>6500)]=0
+    x=np.fft.irfft(spectrum,n=n)*np.hanning(n)
+    return np.rint(PEAK_LEVELS[level]*x/np.max(np.abs(x))).astype("<i2")
+
+def fit_pcm(cycles, channel, chunk_frames, level="legacy"):
+    if type(cycles) is not int or not 5<=cycles<=MAX_CYCLES:
+        raise ValueError("DeviceFit requires 5–20 cycles")
+    size=chunk_frames*16
+    pending=b""
+    for cycle in range(cycles):
+        frames=np.zeros((FIT_SLOT,8),dtype="<i2")
+        x=fit_probe(channel,cycle,level)
+        frames[:len(x),channel]=x
+        pending+=frames.tobytes()
+        end=len(pending)//size*size
+        for offset in range(0,end,size):
+            yield pending[offset:offset+size]
+        pending=pending[end:]
+    if pending:
+        yield pending.ljust(size,b"\0")
