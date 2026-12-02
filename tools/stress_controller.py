@@ -28,9 +28,14 @@ class ProtocolConfig:
     injected_delay_chunk: int = 3
     repetitions: int = 1
     sweep: bool = False
+    experimental_low_latency: bool = False
+    minimum_lead_ms: int = 50
+    pcm_chunk_ms: int = 20
+    sdk_warmup: bool = False
+    realtime_capture: bool = False
 
     def tuning(self):
-        return PipelineTuning(self.producer_buffer_ms,self.producer_prefill_ms,self.send_ahead_ms,self.catchup_burst,self.injected_delay_ms,self.injected_delay_chunk)
+        return PipelineTuning(self.producer_buffer_ms,self.producer_prefill_ms,self.send_ahead_ms,self.catchup_burst,self.injected_delay_ms,self.injected_delay_chunk,self.experimental_low_latency,self.minimum_lead_ms,self.pcm_chunk_ms,self.sdk_warmup,self.realtime_capture)
 
     def __post_init__(self):
         if type(self.endpoints) is not int or not 1<=self.endpoints<=4:
@@ -38,11 +43,15 @@ class ProtocolConfig:
         if self.render_mode not in ("live","prerender","buffered","all") or type(self.record_energy) is not bool:
             raise ValueError("Invalid protocol benchmark settings")
         self.tuning()
+        if self.experimental_low_latency and (self.render_mode!="live" or self.pattern!="multichannel"):
+            raise ValueError("Low latency experiments require Live multichannel")
+        if int(self.seconds*48000) % (self.pcm_chunk_ms*48):
+            raise ValueError("Source duration must contain whole chunks")
         if type(self.sweep) is not bool or (self.sweep and (self.seconds!=10 or self.pattern!='multichannel' or self.render_mode=='all' or self.repetitions>3)):
             raise ValueError('Sweep requires 10 s multichannel, one pipeline and 1–3 repetitions')
         if type(self.repetitions) is not int or not 1<=self.repetitions<=5 or self.seconds*self.repetitions>3600:
             raise ValueError('Use 1–5 repetitions, at most 60 source minutes per pipeline')
-        if self.injected_delay_ms and self.injected_delay_chunk>=round(self.seconds*50):
+        if self.injected_delay_ms and self.injected_delay_chunk>=round(self.seconds*1000/self.pcm_chunk_ms):
             raise ValueError('Injected delay chunk outside source')
         from opensurround.protocol_source import validate_duration
         validate_duration(self.seconds,self.render_mode,self.prerender_budget_mib)
@@ -58,6 +67,10 @@ async def protocol_suite(config, progress, cancelled):
         modes = ("live","buffered")
         skipped.append({"render_mode":"prerender","reason":"Selected PCM budget or available RAM safety reserve"})
     combinations=[(lead,delay) for lead in (100,200,300,500,1000) for delay in (0,50,100,250,500,1000)] if config.sweep else [(config.send_ahead_ms,config.injected_delay_ms)]
+    if config.sweep and config.experimental_low_latency:
+        combinations=[(lead,delay) for lead in (20,30,40,50,75,100,150,200,300) if lead>config.minimum_lead_ms for delay in (0,20,50)]
+    if config.sweep and config.injected_delay_chunk>=round(config.seconds*1000/config.pcm_chunk_ms):
+        raise ValueError("Sweep injection chunk outside source")
     jobs=[(mode,lead,delay,rep) for lead,delay in combinations for rep in range(1,config.repetitions+1) for mode in modes]
     runs = []
     for i,(mode,lead,delay,rep) in enumerate(jobs):
@@ -93,9 +106,9 @@ async def protocol_suite(config, progress, cancelled):
         if config.sweep:
             row["sweep_case"]={"lead_ms":lead,"delay_ms":delay}
             failure=(row.get("server_timing") or {}).get("master_timeline",{}).get("failure") or {}
-            expected=delay>=lead
+            expected=delay>0 and lead-delay<=tuning.minimum_lead_ms
             guard=(row.get("server_timing") or {}).get("timestamp_guard") or {}
-            correct_abort=(failure.get("phase")=="before" and failure.get("frame_offset")==config.injected_delay_chunk*960 and failure.get("lead_us",50000)<50000 and guard.get("discontinuities")==0 and not row.get("qualified"))
+            correct_abort=(failure.get("phase")=="before" and failure.get("frame_offset")==config.injected_delay_chunk*tuning.pcm_chunk_ms*48 and failure.get("lead_us",tuning.minimum_lead_ms*1000)<tuning.minimum_lead_ms*1000 and guard.get("discontinuities")==0 and not row.get("qualified"))
             row["experiment_outcome"]=("expected_fail" if correct_abort else "unexpected_pass" if row.get("qualified") else "unexpected_fail") if expected else ("pass" if row.get("qualified") else "unexpected_fail")
         row["started"]=started
         row["finished"]=time.time()
@@ -184,6 +197,6 @@ class StressController:
         if len(run_id)!=32 or any(c not in "0123456789abcdef" for c in run_id):
             raise ValueError("Invalid run ID")
         p=self.directory/(run_id+".json")
-        if p.stat().st_size>32_000_000:
+        if p.stat().st_size>64_000_000:
             raise ValueError("Result too large")
         return json.loads(p.read_text())
