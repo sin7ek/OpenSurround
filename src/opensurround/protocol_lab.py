@@ -73,6 +73,8 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
         raise ValueError('Insufficient available memory for prerender and safety reserve')
     if pattern not in ("tone","multichannel") or (pattern=="tone" and seconds!=1.5):
         raise ValueError("Tone is the original 1.5 second test; use multichannel for longer runs")
+    if tuning.injected_delay_ms and tuning.injected_delay_chunk>=round(seconds*50):
+        raise ValueError("Injected delay chunk outside source")
     expected = await asyncio.to_thread(expected_hashes,seconds,endpoints) if pattern=="multichannel" else None
     started = time.monotonic()
     identities = [Identity.generate() for _ in range(endpoints)]
@@ -142,7 +144,7 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
             qualified=engine.result.get("state")=="completed" and all(r["frames"]==expected_frames and r["bytes"]==expected_frames*4 and r["chunks"]==r["callbacks"] and r["stream_starts"]==1 and not r["timestamp_errors"] and not r["format_errors"] and not r["callback_error"] for r in rows) and (all(r["pcm_match"] for r in rows) if expected is not None else rows[0]["nonzero_chunks"]>0 and all(not r["nonzero_chunks"] for r in rows[1:]))
             timing={k:v for k,v in (engine.timing or {}).items() if k not in ("chunks","cpu_samples","cpu")}
             return {"qualified":qualified,"timestamp_tolerance_us":TIMESTAMP_TOLERANCE_US,"engine":engine.result,"endpoints":rows,"render_mode":render_mode,
-                    "elapsed_s":time.monotonic()-started,"source_seconds":seconds,"pattern":pattern,"timeline_mode":"explicit","pipeline_tuning":asdict(tuning),"effective_prefill_ms":((tuning.producer_prefill_ms+19)//20)*20 if render_mode=="buffered" else None,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
+                    "elapsed_s":time.monotonic()-started,"source_seconds":seconds,"pattern":pattern,"timeline_mode":"explicit","virtual_client_buffer_bytes":1000000,"virtual_client_pcm_capacity_ms":1000000/192,"pipeline_tuning":asdict(tuning),"effective_prefill_ms":((tuning.producer_prefill_ms+19)//20)*20 if render_mode=="buffered" else None,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
                     "scope":"authenticated SDK over localhost; no Wi-Fi, sound output or hardware clock validation"}
         finally:
             await engine.stop()
