@@ -89,4 +89,11 @@ def test_experimental_floor(ms):
 @pytest.mark.parametrize("ms",[5,10,15,20,25,40])
 def test_variable_source_chunks_preserve_pcm(ms):
     from opensurround.protocol_source import protocol_pcm
-    assert b"".join(protocol_pcm(10,ms*48))==b"".join(protocol_pcm(10))
+    seconds=3 if ms==15 else 10
+    assert b"".join(protocol_pcm(seconds,ms*48))==b"".join(protocol_pcm(seconds))
+
+
+def test_incomplete_source_chunk_rejected():
+    from opensurround.protocol_source import protocol_pcm
+    with pytest.raises(ValueError,match="whole positive chunks"):
+        list(protocol_pcm(10,15*48))
