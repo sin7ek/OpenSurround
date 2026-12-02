@@ -37,3 +37,26 @@ def test_invalid_format():
     assert row["format_errors"]==1
     assert row["callback_error"]
     assert row["chunks"]==row["frames"]==0
+
+
+def test_timestamp_diagnostics_bounds_and_sign(monkeypatch):
+    from opensurround import protocol_lab
+    monkeypatch.setattr(protocol_lab,"MAX_TIMESTAMP_EVENTS",2)
+    row=make_row()
+    fmt=SimpleNamespace(codec=AudioCodec.PCM,pcm_format=SimpleNamespace(channels=2,bit_depth=16,sample_rate=48000))
+    digest=hashlib.sha256()
+    payload=bytes(3840)
+    for ts in (100000,122000,145000,160000,200000):
+        record_audio(row,digest,ts,payload,fmt)
+    d=row["timestamp_diagnostics"]
+    assert d["comparisons"]==4
+    assert row["timestamp_errors"]==3
+    assert d["gaps"]==2 and d["overlaps"]==1
+    assert d["max_abs_delta_us"]==20000
+    assert len(d["events"])==2 and d["omitted_events"]==1
+    assert d["events"][0]["delta_us"]==3000
+    assert d["events"][0]["frame_offset"]==1920
+    assert d["events"][1]["delta_us"]==-5000
+    assert d["worst_event"]["actual_us"]==200000
+    assert row["frames"]==4800
+    assert digest.hexdigest()==hashlib.sha256(payload*5).hexdigest()
