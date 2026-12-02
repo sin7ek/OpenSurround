@@ -87,7 +87,7 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
                           for i,identity in enumerate(identities)),True)
     with tempfile.TemporaryDirectory(prefix="ows-loopback-") as directory:
         server = await create_server(config,directory)
-        engine = Engine(config,server)
+        engine = Engine(config,server,experimental_tuning=tuning if tuning.experimental_low_latency else None)
         app = web.Application()
         app.router.add_get(SendspinServer.API_PATH,server.on_client_connect)
         runner = web.AppRunner(app)
