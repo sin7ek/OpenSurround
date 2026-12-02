@@ -18,6 +18,7 @@ class ProtocolConfig:
     record_energy: bool = True
     seconds: float = 1.5
     pattern: str = "tone"
+    prerender_budget_mib: int = 256
 
     def __post_init__(self):
         if type(self.endpoints) is not int or not 1<=self.endpoints<=4:
@@ -25,13 +26,18 @@ class ProtocolConfig:
         if self.render_mode not in ("live","prerender","buffered","all") or type(self.record_energy) is not bool:
             raise ValueError("Invalid protocol benchmark settings")
         from opensurround.protocol_source import validate_duration
-        validate_duration(self.seconds,self.render_mode)
+        validate_duration(self.seconds,self.render_mode,self.prerender_budget_mib)
         if self.pattern not in ("tone","multichannel") or (self.pattern=="tone" and self.seconds!=1.5):
             raise ValueError("Use multichannel pattern for endurance tests")
 
 async def protocol_suite(config, progress, cancelled):
     from opensurround.protocol_lab import run_loopback
     modes = ("live","prerender","buffered") if config.render_mode=="all" else (config.render_mode,)
+    from opensurround.protocol_source import prerender_allowed, available_memory
+    skipped = []
+    if config.render_mode == "all" and not prerender_allowed(config.seconds,config.prerender_budget_mib,available_memory()):
+        modes = ("live","buffered")
+        skipped.append({"render_mode":"prerender","reason":"Selected PCM budget or available RAM safety reserve"})
     runs = []
     for i,mode in enumerate(modes):
         if cancelled(): break
@@ -42,7 +48,7 @@ async def protocol_suite(config, progress, cancelled):
             task=asyncio.create_task(run_loopback(config.endpoints,mode))
         else:
             task=asyncio.create_task(run_loopback(config.endpoints,mode,config.seconds,config.pattern,
-                lambda point:progress({"protocol_mode":mode,"completed":i,"total":len(modes),**point})))
+                lambda point:progress({"protocol_mode":mode,"completed":i,"total":len(modes),**point}), **({"prerender_budget_mib":config.prerender_budget_mib} if config.prerender_budget_mib!=256 else {})))
         try:
             while not task.done():
                 if cancelled():
@@ -65,7 +71,7 @@ async def protocol_suite(config, progress, cancelled):
         runs.append(row)
         progress({"protocol_mode":mode,"completed":i+1,"total":len(modes)})
     state="cancelled" if cancelled() else "completed" if len(runs)==len(modes) and all(r.get("qualified") for r in runs) else "failed"
-    return {"state":state,"qualified":state=="completed","runs":runs,"scope":"Authenticated Sendspin SDK loopback; no physical audio or Wi-Fi."}
+    return {"state":state,"qualified":state=="completed","runs":runs,"skipped":skipped,"scope":"Authenticated Sendspin SDK loopback; no physical audio or Wi-Fi."}
 
 
 class StressController:
