@@ -104,7 +104,7 @@ def test_invalid_experiment(kwargs):
 def test_sweep_expected_failure(monkeypatch):
     async def fake(n,mode,seconds,pattern,progress,**kwargs):
         t=kwargs.get("tuning",ProtocolConfig().tuning())
-        if t.injected_delay_ms>=t.send_ahead_ms:
+        if t.injected_delay_ms>0 and t.send_ahead_ms-t.injected_delay_ms<=t.minimum_lead_ms:
             return {"qualified":False,"server_timing":{"master_timeline":{"failure":{"phase":"before","frame_offset":2880,"lead_us":-1000}},"timestamp_guard":{"discontinuities":0}}}
         return {"qualified":True}
     monkeypatch.setattr(protocol_lab,"run_loopback",fake)
@@ -117,3 +117,23 @@ def test_sweep_expected_failure(monkeypatch):
 def test_sweep_restrictions(kwargs):
     with pytest.raises(ValueError):
         ProtocolConfig(**({"seconds":10,"pattern":"multichannel","sweep":True}|kwargs))
+
+
+@pytest.mark.parametrize("kwargs",[{"experimental_low_latency":False},{"render_mode":"buffered"},{"minimum_lead_ms":50},{"pcm_chunk_ms":7}])
+def test_invalid_low_latency(kwargs):
+    with pytest.raises(ValueError):
+        ProtocolConfig(**({"experimental_low_latency":True,"render_mode":"live","pattern":"multichannel","seconds":10,"minimum_lead_ms":10,"send_ahead_ms":40}|kwargs))
+
+def test_low_latency_sweep(monkeypatch):
+    calls=[]
+    async def fake(n,mode,seconds,pattern,progress,**kwargs):
+        t=kwargs["tuning"]
+        calls.append((t.send_ahead_ms,t.injected_delay_ms))
+        assert t.pcm_chunk_ms==10 and t.realtime_capture and t.sdk_warmup
+        if t.injected_delay_ms and t.send_ahead_ms-t.injected_delay_ms<=t.minimum_lead_ms:
+            return {"qualified":False,"server_timing":{"master_timeline":{"failure":{"phase":"before","frame_offset":1440,"lead_us":9000}},"timestamp_guard":{"discontinuities":0}}}
+        return {"qualified":True}
+    monkeypatch.setattr(protocol_lab,"run_loopback",fake)
+    result=asyncio.run(protocol_suite(ProtocolConfig(render_mode="live",seconds=10,pattern="multichannel",record_energy=False,sweep=True,experimental_low_latency=True,minimum_lead_ms=10,pcm_chunk_ms=10,sdk_warmup=True,realtime_capture=True),lambda p:None,lambda:False))
+    assert len(calls)==27 and result["qualified"]
+    assert (20,0) in calls and (75,50) in calls
