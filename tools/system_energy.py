@@ -91,6 +91,24 @@ def read_history(hours):
     except (OSError, sqlite3.Error):
         return {"available":False,"rows":[]}
 
+def test_energy(before, after):
+    """Approximate whole-host RAPL energy during sampled test window."""
+    if not before.get("available") or not after.get("available"):
+        return {"available":False,"reason":"Energy monitor unavailable"}
+    elapsed = after["timestamp"]-before["timestamp"]
+    if elapsed <= 0 or not before.get("boot_id") or before.get("boot_id") != after.get("boot_id"):
+        return {"available":False,"reason":"No comparable samples"}
+    zones = {}
+    for key, end in after.get("zones",{}).items():
+        start = before.get("zones",{}).get(key)
+        if not start or start["name"] != end["name"]:
+            continue
+        joules = (end["total_kwh"]-start["total_kwh"])*3.6e6
+        if joules >= 0:
+            zones[key] = {"name":end["name"],"joules":joules,"mean_w":joules/elapsed}
+    return {"available":bool(zones),"sample_start":before["timestamp"],"sample_end":after["timestamp"],
+            "elapsed_s":elapsed,"zones":zones,"scope":"whole processor, approximate sampled window; not isolated audio energy"}
+
 def main():
     db = open_db(STATE / "energy.sqlite")
     previous, ticks, start = counters(), cpu_ticks(), time.monotonic()
@@ -114,7 +132,7 @@ def main():
                 db.execute("DELETE FROM history WHERE ts < ?", (ts-8*86400,))
                 last_history=ts
         total = new_ticks[0]-ticks[0]
-        data = dict(available=True,timestamp=ts,zones=values,**system(),
+        data = dict(available=True,timestamp=ts,boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),zones=values,**system(),
                     cpu_percent=max(0,min(100,100*(1-(new_ticks[1]-ticks[1])/total))) if total>0 else None)
         tmp = LIVE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
