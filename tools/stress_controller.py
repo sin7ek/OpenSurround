@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from opensurround.config import PipelineTuning
 from opensurround.stress import StressConfig, run_stress
 from opensurround.network_model import NetworkConfig, simulate
 from system_energy import read_live, test_energy, hardware_window
@@ -19,12 +20,20 @@ class ProtocolConfig:
     seconds: float = 1.5
     pattern: str = "tone"
     prerender_budget_mib: int = 256
+    producer_buffer_ms: int = 500
+    producer_prefill_ms: int = 250
+    send_ahead_ms: int = 1000
+    catchup_burst: int = 4
+
+    def tuning(self):
+        return PipelineTuning(self.producer_buffer_ms,self.producer_prefill_ms,self.send_ahead_ms,self.catchup_burst)
 
     def __post_init__(self):
         if type(self.endpoints) is not int or not 1<=self.endpoints<=4:
             raise ValueError("Use 1–4 virtual stereo endpoints")
         if self.render_mode not in ("live","prerender","buffered","all") or type(self.record_energy) is not bool:
             raise ValueError("Invalid protocol benchmark settings")
+        self.tuning()
         from opensurround.protocol_source import validate_duration
         validate_duration(self.seconds,self.render_mode,self.prerender_budget_mib)
         if self.pattern not in ("tone","multichannel") or (self.pattern=="tone" and self.seconds!=1.5):
@@ -38,6 +47,9 @@ async def protocol_suite(config, progress, cancelled):
     if config.render_mode == "all" and not prerender_allowed(config.seconds,config.prerender_budget_mib,available_memory()):
         modes = ("live","buffered")
         skipped.append({"render_mode":"prerender","reason":"Selected PCM budget or available RAM safety reserve"})
+    tuning=config.tuning()
+    options={"tuning":tuning} if tuning!=PipelineTuning() else {}
+    if config.prerender_budget_mib!=256: options["prerender_budget_mib"]=config.prerender_budget_mib
     runs = []
     for i,mode in enumerate(modes):
         if cancelled(): break
@@ -45,10 +57,10 @@ async def protocol_suite(config, progress, cancelled):
         started=time.time()
         before=read_live() if config.record_energy else {}
         if config.pattern=="tone" and config.seconds==1.5:
-            task=asyncio.create_task(run_loopback(config.endpoints,mode))
+            task=asyncio.create_task(run_loopback(config.endpoints,mode,**options))
         else:
             task=asyncio.create_task(run_loopback(config.endpoints,mode,config.seconds,config.pattern,
-                lambda point:progress({"protocol_mode":mode,"completed":i,"total":len(modes),**point}), **({"prerender_budget_mib":config.prerender_budget_mib} if config.prerender_budget_mib!=256 else {})))
+                lambda point:progress({"protocol_mode":mode,"completed":i,"total":len(modes),**point}), **options))
         try:
             while not task.done():
                 if cancelled():
