@@ -168,3 +168,37 @@ mod tests {
         assert!(JitterBuffer::new(48,96,1,4097).is_err());
     }
 }
+
+/// Sample-indexed schedule on an already mapped local monotonic clock.
+/// This deliberately does not estimate inter-device clock offset or drift.
+#[derive(Debug, Clone, Copy)]
+pub struct Timeline {
+    origin_ns: u64,
+    lead_ns: u64,
+}
+impl Timeline {
+    pub fn new(origin_ns:u64,lead_ns:u64)->Self {Self{origin_ns,lead_ns}}
+    pub fn deadline_ns(&self,frame:u64)->Option<u64> {
+        let offset=u64::try_from(u128::from(frame)*1_000_000_000/u128::from(RATE)).ok()?;
+        self.origin_ns.checked_add(self.lead_ns)?.checked_add(offset)
+    }
+    pub fn is_due(&self,frame:u64,now_ns:u64)->bool {
+        self.deadline_ns(frame).map_or(false,|deadline|now_ns>=deadline)
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+    #[test] fn sample_anchored_deadlines() {
+        let t=Timeline::new(1_000_000_000,20_000_000);
+        assert_eq!(t.deadline_ns(0),Some(1_020_000_000));
+        assert_eq!(t.deadline_ns(240),Some(1_025_000_000));
+        assert_eq!(t.deadline_ns(48_000*300),Some(301_020_000_000));
+        assert!(!t.is_due(240,1_024_999_999));
+        assert!(t.is_due(240,1_025_000_000));
+    }
+    #[test] fn overflow_is_rejected() {
+        assert_eq!(Timeline::new(u64::MAX,1).deadline_ns(0),None);
+    }
+}
