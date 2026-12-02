@@ -82,3 +82,20 @@ def test_custom_tuning_forwarded(monkeypatch):
     assert [mode for mode,_ in calls]==["live","prerender","buffered"]
     assert all(t==config.tuning() for _,t in calls)
     assert config.tuning().send_ahead_ms==500
+
+
+def test_repetitions_and_injection(monkeypatch):
+    calls=[]
+    async def fake(n,mode,**kwargs):
+        calls.append(kwargs["tuning"].injected_delay_ms)
+        return {"qualified":True,"render_mode":mode}
+    monkeypatch.setattr(protocol_lab,"run_loopback",fake)
+    result=asyncio.run(protocol_suite(ProtocolConfig(repetitions=5,injected_delay_ms=250,record_energy=False),lambda p:None,lambda:False))
+    assert calls==[250]*5
+    assert [r["repetition"] for r in result["runs"]]==list(range(1,6))
+    assert result["qualified"]
+
+@pytest.mark.parametrize("kwargs",[{"repetitions":0},{"repetitions":6},{"injected_delay_ms":21},{"injected_delay_ms":20,"injected_delay_chunk":75}])
+def test_invalid_experiment(kwargs):
+    with pytest.raises(ValueError):
+        ProtocolConfig(**kwargs)
