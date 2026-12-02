@@ -123,8 +123,10 @@ class SyncLab:
                     "history":[p.stem for p in history]}
 
     def start(self, cycles, mic_channel, level="legacy", purpose="timing", fit_channel=None, fit_phase="unlabelled", fit_endpoint=None, fit_mode="left", broadband_ack=False, render_mode="prerender", pacing="legacy"):
-        if render_mode not in ("prerender","live") or pacing not in ("legacy","anchored"):
+        if render_mode not in ("prerender","live","buffered") or pacing not in ("legacy","anchored"):
             raise ValueError("Invalid timing experiment")
+        if render_mode=="buffered" and pacing!="anchored":
+            raise ValueError("Buffered pipeline requires fixed timeline")
         if fit_phase not in ("unlabelled","before_reboot","after_reboot"):
             raise ValueError("Invalid reboot phase")
         if purpose=="fit" and (type(fit_channel) is not int or fit_channel not in CHANNELS or type(cycles) is not int or not 5<=cycles<=MAX_CYCLES):
