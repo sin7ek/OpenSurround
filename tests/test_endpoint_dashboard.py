@@ -31,3 +31,25 @@ def test_missing_diagnostics(monkeypatch, tmp_path):
     assert data["errors"]["wifi"]
     assert data["errors"]["log"]
     assert data["sockets"] == {}
+
+
+def test_quiet_polling_ui_contract():
+    html=dashboard.HTML
+    assert 'id="quietBenchmark"' in html
+    assert "'/api/status/light'" in html
+    assert "&&lastStressActive" in html
+    assert "stressView({...d,engine:{available:false}})" in html
+    assert "if(!lastStressActive){lastFullRefresh=0;refreshAgain=true}" in html
+
+def test_history_cache_updates_on_new_completed_job(tmp_path):
+    import sys
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
+    from control_center import Monitor
+    monitor=Monitor(tmp_path/"history.sqlite")
+    empty=monitor.record({})
+    assert empty==[]
+    assert monitor.record({}) is empty
+    job={"test":{"kind":"audio","active":False,"exit_code":0,"started":123}}
+    records=monitor.record(job)
+    assert len(records)==1 and records[0]["state"]=="completed"
+    assert monitor.record(job) is records
