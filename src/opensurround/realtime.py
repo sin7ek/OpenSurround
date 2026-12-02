@@ -3,6 +3,7 @@ import asyncio
 import queue
 import threading
 import time
+from .timing_monitor import MetricSeries
 
 class PCMBuffer:
     """Single producer, single consumer; backpressure never discards audio."""
@@ -17,12 +18,19 @@ class PCMBuffer:
         self.error=None
         self.stats={"produced":0,"consumed":0,"high_water_chunks":0,
                     "backpressure_events":0,"underruns":0,"capacity_chunks":capacity}
+        self.generation=MetricSeries()
+        self.enqueue_wait=MetricSeries()
         self.thread=threading.Thread(target=self._produce,daemon=True)
     def start(self):
         self.thread.start()
     def _produce(self):
         try:
-            for raw in self.source:
+            iterator=iter(self.source)
+            while not self.stop_event.is_set():
+                started=time.monotonic()
+                try: raw=next(iterator)
+                except StopIteration: break
+                self.generation.add((time.monotonic()-started)*1000)
                 if self.stop_event.is_set():break
                 if len(raw)!=self.chunk_bytes:
                     raise ValueError("Invalid PCM chunk size")
@@ -31,6 +39,7 @@ class PCMBuffer:
                 while not self.stop_event.is_set():
                     try:
                         self.queue.put((raw,ready),timeout=.02)
+                        self.enqueue_wait.add((time.monotonic()-ready)*1000)
                         self.stats["produced"]+=1
                         self.stats["high_water_chunks"]=max(self.stats["high_water_chunks"],self.queue.qsize())
                         break
@@ -69,7 +78,9 @@ class PCMBuffer:
         await asyncio.to_thread(self.thread.join,2)
         return not self.thread.is_alive()
     def report(self):
-        return {**self.stats,"remaining_chunks":self.queue.qsize(),"worker_alive":self.thread.is_alive()}
+        return {**self.stats,"remaining_chunks":self.queue.qsize(),"worker_alive":self.thread.is_alive(),
+                "generation_ms":self.generation.report() if not self.thread.is_alive() else None,
+                "enqueue_wait_ms":self.enqueue_wait.report() if not self.thread.is_alive() else None}
 
 class FixedScheduler:
     """Immutable origin, bounded lateness and bounded consecutive catch-up."""
