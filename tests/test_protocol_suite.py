@@ -13,6 +13,7 @@ def test_config():
             ProtocolConfig(**kwargs)
 
 def test_all_modes(monkeypatch):
+    monkeypatch.setattr("opensurround.protocol_source.available_memory",lambda:8*1024**3)
     calls=[]
     async def fake(n,mode):
         calls.append((n,mode))
@@ -26,6 +27,7 @@ def test_all_modes(monkeypatch):
     assert all(not row["system_energy"]["available"] for row in result["runs"])
 
 def test_failure_continues(monkeypatch):
+    monkeypatch.setattr("opensurround.protocol_source.available_memory",lambda:8*1024**3)
     async def fake(n,mode):
         if mode=="live":
             raise RuntimeError("test error")
@@ -40,3 +42,19 @@ def test_cancel_before_start():
     result=asyncio.run(protocol_suite(ProtocolConfig(),lambda p:None,lambda:True))
     assert result["state"]=="cancelled"
     assert result["runs"]==[]
+
+
+@pytest.mark.parametrize("seconds,budget,expected",[(900,256,["live","buffered"]),(3600,256,["live","buffered"]),(900,768,["live","prerender","buffered"]),(3600,3072,["live","prerender","buffered"])])
+def test_long_comparison(monkeypatch,seconds,budget,expected):
+    monkeypatch.setattr("opensurround.protocol_source.available_memory",lambda:8*1024**3)
+    calls=[]
+    async def fake(n,mode,duration,pattern,progress,**kwargs):
+        calls.append(mode)
+        return {"qualified":True,"render_mode":mode}
+    monkeypatch.setattr(protocol_lab,"run_loopback",fake)
+    points=[]
+    result=asyncio.run(protocol_suite(ProtocolConfig(4,"all",False,seconds,"multichannel",budget),points.append,lambda:False))
+    assert calls==expected
+    assert result["qualified"]
+    assert points[-1]["completed"]==len(expected)
+    assert bool(result["skipped"])==("prerender" not in expected)
