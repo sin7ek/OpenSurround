@@ -16,6 +16,9 @@ from .engine import Engine
 from .server import create_server
 from .protocol_source import protocol_pcm, expected_hashes, validate_duration, prerender_allowed, available_memory
 
+TIMESTAMP_TOLERANCE_US = 2000
+MAX_TIMESTAMP_EVENTS = 32
+
 def record_audio(row,digest,ts,payload,fmt):
     """Record an SDK callback atomically enough to expose every validation error."""
     row["callbacks"]+=1
@@ -26,7 +29,26 @@ def record_audio(row,digest,ts,payload,fmt):
             return
         frames=len(payload)//4
         end=ts+round(frames*1e6/pcm.sample_rate)
-        discontinuity=row["last_end"] is not None and abs(ts-row["last_end"])>2000
+        expected_ts=row["last_end"]
+        delta=ts-expected_ts if expected_ts is not None else None
+        discontinuity=delta is not None and abs(delta)>TIMESTAMP_TOLERANCE_US
+        if delta is not None:
+            stats=row.setdefault("timestamp_diagnostics",dict(tolerance_us=TIMESTAMP_TOLERANCE_US,comparisons=0,
+                max_abs_delta_us=0,gaps=0,overlaps=0,events=[],omitted_events=0))
+            stats["comparisons"]+=1
+            stats["max_abs_delta_us"]=max(stats["max_abs_delta_us"],abs(delta))
+            if discontinuity:
+                kind="gap" if delta>0 else "overlap"
+                stats["gaps" if delta>0 else "overlaps"]+=1
+                event=dict(callback=row["callbacks"],chunk_index=row["chunks"],frame_offset=row["frames"],
+                    source_ms=row["frames"]*1000/pcm.sample_rate,expected_us=expected_ts,actual_us=ts,
+                    delta_us=delta,kind=kind,frames=frames,received_monotonic_ns=time.monotonic_ns())
+                if len(stats["events"])<MAX_TIMESTAMP_EVENTS:
+                    stats["events"].append(event)
+                else:
+                    stats["omitted_events"]+=1
+                if "worst_event" not in stats or abs(delta)>abs(stats["worst_event"]["delta_us"]):
+                    stats["worst_event"]=event
         nonzero=bool(any(payload))
         digest.update(payload)
         row["frames"]+=frames
@@ -115,8 +137,8 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
                     row["expected_sha256"]=wanted
                     row["pcm_match"]=row["sha256"]==wanted
             qualified=engine.result.get("state")=="completed" and all(r["frames"]==expected_frames and r["bytes"]==expected_frames*4 and r["chunks"]==r["callbacks"] and r["stream_starts"]==1 and not r["timestamp_errors"] and not r["format_errors"] and not r["callback_error"] for r in rows) and (all(r["pcm_match"] for r in rows) if expected is not None else rows[0]["nonzero_chunks"]>0 and all(not r["nonzero_chunks"] for r in rows[1:]))
-            timing={k:v for k,v in (engine.timing or {}).items() if k not in ("chunks","cpu_samples")}
-            return {"qualified":qualified,"engine":engine.result,"endpoints":rows,"render_mode":render_mode,
+            timing={k:v for k,v in (engine.timing or {}).items() if k not in ("chunks","cpu_samples","cpu")}
+            return {"qualified":qualified,"timestamp_tolerance_us":TIMESTAMP_TOLERANCE_US,"engine":engine.result,"endpoints":rows,"render_mode":render_mode,
                     "elapsed_s":time.monotonic()-started,"source_seconds":seconds,"pattern":pattern,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
                     "scope":"authenticated SDK over localhost; no Wi-Fi, sound output or hardware clock validation"}
         finally:
