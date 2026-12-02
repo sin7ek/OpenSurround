@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Read-only local OpenSurround dashboard. No root or extra dependencies."""
+import argparse
+import hmac
+import secrets
+import base64
+import os
+from pathlib import Path
+
+import datetime
+import json
+import re
+import subprocess
+import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections import deque
+
+def run(*args):
+    try:
+        return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=3), None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "", str(exc) + (": " + str(exc.output).strip() if getattr(exc, "output", None) else "")
+
+POLICY_HELPER = Path("/usr/local/sbin/ows-network-policy")
+POLICY_ACTIONS = {"discover", "close", "approve", "revoke", "internet-on", "internet-off"}
+
+def network_policy(action="status", mac=""):
+    if not POLICY_HELPER.is_file():
+        return {"available": False, "error": "Network policy not installed"}
+    if action not in POLICY_ACTIONS | {"status"}:
+        raise ValueError("Invalid network action")
+    if action in ("approve", "revoke"):
+        if not isinstance(mac, str) or not re.fullmatch(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}", mac):
+            raise ValueError("Invalid MAC address")
+    else:
+        mac = ""
+    result = subprocess.run(["sudo", "-n", str(POLICY_HELPER), action],
+                            input=mac + "\n", text=True, capture_output=True, timeout=15)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip()[-1000:] or "Network policy command failed")
+    if action == "status":
+        return {"available": True, **json.loads(result.stdout)}
+    return {"ok": True}
+
+def snapshot(config, log, interface):
+    port = config["server"]["port"]
+    tcp, tcp_error = run("ss", "-tnH", "state", "established", f"( sport = :{port} )")
+    wifi, wifi_error = run("iw", "dev", interface, "station", "dump")
+    if wifi_error:
+        wifi, wifi_error = run("sudo", "-n", "iw", "dev", interface, "station", "dump")
+    neighbors, _ = run("ip", "neigh", "show", "dev", interface)
+    mac_to_ip = {}
+    for line in neighbors.splitlines():
+        fields = line.split()
+        if "lladdr" in fields:
+            mac_to_ip[fields[fields.index("lladdr")+1].lower()] = fields[0]
+    sockets = {}
+    for line in tcp.splitlines():
+        fields = line.split()
+        if len(fields) >= 4:
+            ip = fields[-1].rsplit(":", 1)[0].strip("[]")
+            sockets[ip] = {"send_q": int(fields[-3]), "peer": fields[-1]}
+    stations = []
+    for block in re.split(r"(?m)^Station ", wifi)[1:]:
+        mac = block.split()[0].lower()
+        fields = dict(line.strip().split(":", 1) for line in block.splitlines()[1:] if ":" in line)
+        stations.append({"mac": mac, "ip": mac_to_ip.get(mac), **{k: fields[k].strip() for k in ("signal", "tx bitrate", "rx bitrate", "tx retries", "tx failed", "tx packets", "associated", "authorized") if k in fields}})
+    try:
+        with log.open("rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell()-2_000_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        log_error = None
+    except OSError as exc:
+        lines, log_error = [], str(exc)
+    # Keep historical observations separate from current socket state.
+    endpoints = []
+    for name, ep in config.get("endpoints", {}).items():
+        cid = ep.get("match_client_id", "")
+        relevant = [line for line in lines if cid and f"[{cid}]" in line]
+        hello = next((line for line in reversed(relevant) if "Received client/hello:" in line), "")
+        match = re.search(r"ClientHelloPayload\(name='([^']*)'", hello)
+        summary = next((line for line in reversed(relevant) if "Send summary" in line), "")
+        endpoints.append({"name": name, "client_id": cid, "player": match.group(1) if match else ep.get("match_name", ""), "channels": ep["source_channels"], "last_summary": summary, "late_chunks_in_tail": sum("Discarding late chunk" in line for line in relevant), "disconnects_in_tail": sum("Connection disconnected" in line for line in relevant)})
+    listener, listener_error = run("ss", "-ltnH", f"( sport = :{port} )")
+    return {"time": datetime.datetime.now().astimezone().isoformat(), "listening": bool(listener.strip()) if not listener_error else None, "endpoints": endpoints, "sockets": sockets, "stations": stations, "errors": {"tcp": tcp_error, "wifi": wifi_error, "log": log_error, "listener": listener_error}, "events": list(deque((line for line in lines if any(word in line for word in ("stream/start", "Connection disconnected", "WebSocket error", "Endpoint ", "End of WAV", "TimeoutError", "Rejecting"))), maxlen=40))}
+
+HTML = r"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenSurround · Monitor</title><style>
+:root{color-scheme:dark;font:16px system-ui;background:#10151d;color:#e4e9f1}body{max-width:1100px;margin:32px auto;padding:0 20px}h1{font-size:30px;margin-bottom:4px}h2{font-size:19px;margin-top:30px}small,p{color:#a7b5c8}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}article,pre{background:#1b2431;border:1px solid #344256;border-radius:12px;padding:16px;overflow-wrap:anywhere}pre{white-space:pre-wrap;font-size:12px;max-height:320px;overflow:auto}summary{cursor:pointer;padding:8px 0}button,input{font:inherit;padding:7px 10px;border:1px solid #536478;border-radius:6px;background:#26384a;color:#e4e9f1}button:not(:disabled){cursor:pointer}button:disabled{opacity:.45}input{width:64px}strong{color:#91d8bf}table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;padding:10px;border-bottom:1px solid #344256}#network{overflow-x:auto}.error{color:#ffb48c}nav{display:flex;flex-wrap:wrap;gap:12px;padding:12px 0}nav a{color:#91d8bf;text-decoration:none}canvas{width:100%;height:160px}#speakerControls{position:relative;display:grid;grid-template-columns:repeat(5,1fr);grid-template-rows:repeat(5,48px);gap:8px;max-width:560px;margin:20px auto;background:#111923;padding:16px;border:1px solid #344256;border-radius:12px}#speakerControls button{width:100%;padding:4px}#speakerControls .roomLabel{text-align:center;align-self:center;color:#a7b5c8}#systemCards article{min-height:75px}#systemCards strong{display:block;font-size:26px}#syncRows{display:flex;flex-direction:column;gap:12px;min-width:0}#syncRows .syncTableWrap{width:100%;overflow-x:auto;min-width:0}#syncRows table{min-width:720px;overflow-wrap:normal}#syncRows th{white-space:normal;word-break:normal;font-size:12px;color:#a7b5c8}#syncRows td{white-space:nowrap;font-variant-numeric:tabular-nums}#syncRows td,#syncRows th{padding:9px 8px}#syncRows p{margin:0;padding:10px 12px;border-left:3px solid #bc9857;background:#202b39;border-radius:4px}#syncRows details{width:100%;min-width:0}#syncRows .syncMetrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}#syncRows .syncMetrics article{padding:12px}#syncRows .syncMetrics strong{display:block;font-size:22px}#syncRows .syncBar{height:9px;background:#344256;border-radius:4px;overflow:hidden}#syncRows .syncBar span{display:block;height:100%;background:#79bfa8}</style>
+<h1>OpenSurround</h1><p>Reference platform / live diagnostics · test monitor</p><p id="status">Connecting…</p><nav><a href="#updates">Updates</a> <a href="#overview">Overview</a> <a href="#speakers">Speakers</a> <a href="#diagnostics">Diagnostics</a> <a href="#access">Network</a> <a href="#history">History</a> <a href="#acoustic">Acoustic Lab</a> <a href="#sync">Synchronisation</a> <a href="#fitAcoustic">DeviceFit Acoustic</a></nav><h2 id="updates">Software updates</h2><article><p>Development channel · feature/reference-platform-512</p><p id="updateState">Checking local status…</p><button id="updateCheck">Check for updates</button> <button id="updateApply" disabled>Install checked update</button><p id="updateMessage"></p><details><summary>Changes and diagnostic output</summary><pre id="updateLog"></pre></details><small>Updates run only while idle. Candidate tests and service health checks run before acceptance. Dependency or installer changes require manual maintenance. Session gain and delay settings reset after restart.</small></article><h2 id="overview">System overview</h2><section id="systemCards"></section><h2 id="speakers">Audio engine</h2><article><p id="engineState">Checking engine…</p><p id="speakerControls"></p><small>Individual speaker tests use the configured channel map. Start with low amplifier volume.</small></article><h2>Calibration</h2><article><p>Session settings (reset after engine restart). Gain and delay apply per endpoint pair.</p><label>Endpoint <select id="calEndpoint"></select></label> <label>Gain dB <input id="calGain" type="number" min="-30" max="0" step="0.5"></label> <label>Delay ms <input id="calDelay" type="number" min="0" max="200" step="0.1"></label> <button id="calApply" onclick="calibrate(false)">Apply</button><p><label>Preroll ms <input id="calLead" type="number" min="100" max="3000" step="100"></label> <button id="leadApply" onclick="calibrate(true)">Apply preroll</button></p><small>Preroll is not measured end-to-end latency. Lower values are experimental.</small><p id="calResult"></p></article><h2>Tests</h2><article><p id="job">No managed test</p><label>Audio cycles <input id="cycles" type="number" min="1" max="20" value="2"></label> <button id="audio" onclick="action('audio')">Start 5.1.2 test</button> <button id="fit" onclick="action('devicefit')">DeviceFit (60 s)</button> <button id="stop" onclick="action('stop')">Stop test</button><p id="actionResult"></p><details><summary>Live test log</summary><pre id="joblog"></pre></details></article><h2>Configured endpoints</h2><section id="nodes"></section><article><h3>Endpoint Manager</h3><p>Replace an existing endpoint with an approved device. Keep channel routing; reset gain and delay.</p><label>Endpoint name <input id="replaceName" style="width:160px" placeholder="center-sub"></label> <label>New client ID <input id="replaceId" style="width:220px"></label> <button id="replaceEndpoint">Replace endpoint</button><p id="replaceResult"></p><small>Approve the new MAC first. Find its client ID in the engine journal after its rejected connection attempt.</small></article><h2 id="access">Network access</h2><article><p id="policyStatus">Loading…</p><p id="policyMacs"></p><div id="policyControls"><button onclick="netAction('discover')">Discovery (120 s)</button> <button onclick="netAction('close')">Close discovery</button> <button onclick="netAction('internet-on')">Internet on</button> <button onclick="netAction('internet-off')">Internet off</button><p><label>MAC <input id="policyMac" style="width:190px" placeholder="aa:bb:cc:dd:ee:ff"></label> <button onclick="netAction('approve')">Approve</button> <button onclick="netAction('revoke')">Revoke</button></p></div><p id="policyResult"></p><small>Packet filtering, not Wi-Fi association control. Discovery allows DHCP only for unknown MACs; audio still requires a registered MAC and configured client ID. Internet is optional public IPv4 forwarding.</small></article><h2 id="diagnostics">Live TCP & Wi-Fi</h2><section><article><strong>RSSI (dBm)</strong><canvas id="rssiChart"></canvas></article><article><strong>TCP Send-Q (bytes)</strong><canvas id="queueChart"></canvas></article></section><p id="chartLegend"></p><small>Recent samples while the dashboard is open. Gaps mean no observation, not zero.</small><div id="network"></div><p>Wi-Fi counters are cumulative; rates are last observed link rates. Endpoint logs are historical, not proof of audible output.</p><h2 id="acoustic">Acoustic Lab</h2><article><p id="micDevice">Checking USB microphone…</p><p><label>Orientation <select id="micAngle"><option value="90">90°</option><option value="0">0°</option></select></label> <input type="file" id="micFile" accept=".txt" style="width:auto;max-width:100%"> <button id="micImport" onclick="micImport()">Import calibration</button></p><p id="micProfiles"></p><canvas id="micCurve"></canvas><p><label>Capture seconds <input id="micSeconds" type="number" min="1" max="30" value="10"></label> <button id="micStart" onclick="micStart()">Capture / noise floor</button></p><p><button id="micMonitor" onclick="micPost('monitor',{})">Start live monitor</button> <button id="micStop" onclick="micPost('stop',{})">Stop monitor</button> <label>Meter range <select id="micRange"><option value="-100,-30">Quiet · −100 to −30 dBFS</option><option value="-80,0">Normal · −80 to 0 dBFS</option><option value="-120,-50">Very quiet · −120 to −50 dBFS</option></select></label></p><section id="micMeters"></section><small>Live monitor stops automatically after five minutes. Range changes display only.</small><p id="micResult"></p><p id="micAction"></p><small>Native USB capture, two hardware channels displayed separately. Levels are dBFS, not SPL. Capture is explicit and bounded; no recorded audio is stored. Calibration curves are stored locally, not yet applied to levels.</small></article><h2 id="sync">Synchronisation Lab</h2><article><p>Experimental relative acoustic timing. All seven non-LFE speakers must be audible. Start with low amplifier volume. Keep the microphone stationary and the room quiet.</p><p><label>Cycles <input id="syncCycles" type="number" min="2" max="20" value="5"></label> <label>Microphone channel <select id="syncMic"><option value="0">1</option><option value="1">2</option></select></label> <label>Probe level <select id="syncLevel"><option value="legacy">Original −23.5 dBFS</option><option value="medium">Medium −18 dBFS</option><option value="high">High −12 dBFS</option><option value="maximum">Maximum −6 dBFS</option></select></label> <label><input id="syncVolumeAck" type="checkbox"> Safe listening volume checked</label> <button id="syncStart">Start timing measurement</button> <button id="syncLevelCheck">Check levels (75 s)</button> <button id="syncStop">Cancel measurement</button></p><p id="syncState"></p><p id="syncAction"></p><p id="syncInfo"></p><section id="syncRows"></section><p id="balanceInfo"></p><button id="balanceApply" disabled>Apply suggested level balance</button><small>Matches the quietest endpoint using digital attenuation only. Session settings; repeat level check after applying. LFE excluded.</small><p><label>Saved measurement <select id="syncHistory"></select></label> <button id="syncLoad">View</button> <a id="syncJSON">JSON</a> · <a id="syncCSV">CSV</a></p><small>Relative to FL per cycle, after removing nominal slot offsets. Strongest correlation peak, not necessarily direct arrival. Includes speaker distance and processing. No absolute latency or automatic correction.</small></article><h2 id="fitAcoustic">DeviceFit Acoustic</h2><article><p>Test one registered endpoint channel. Other endpoints may remain disconnected. Use the same probe level and microphone settings as Synchronisation Lab.</p><label>Channel <select id="fitChannel"><option value="0">FL</option><option value="1">FR</option><option value="2">C</option><option value="4">SL</option><option value="5">SR</option><option value="6">HL</option><option value="7">HR</option></select></label> <label>Cycles <input id="fitCycles" type="number" min="5" max="20" value="20"></label> <label>Session <select id="fitPhase"><option value="unlabelled">Normal</option><option value="before_reboot">Before reboot</option><option value="after_reboot">After reboot</option></select></label> <button id="fitAcousticStart">Start endpoint test</button><p id="fitAcousticState"></p><button id="fitRefresh">Refresh qualification</button> <a href="/api/devicefit/acoustic/export" download="devicefit-acoustic.json">Export anonymized profile</a><p><small>Reboot labels are manually assigned. The isolated test measures elapsed timing against the microphone clock, not absolute latency. Results appear in Synchronisation Lab.</small></p><div id="fitProfiles"></div></article><h2 id="history">Test history</h2><article id="historyRows"></article><h2>Recent events</h2><details><summary>Show recent events</summary><pre id="events"></pre></details><p id="errors" class="error"></p>
+<script>
+const el=id=>document.getElementById(id);
+function tag(t,s){const e=document.createElement(t);e.textContent=s;return e}
+let token="";
+async function micPost(path,data){try{const r=await fetch('/api/acoustic/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-OWS-Token':token},body:JSON.stringify(data)});const d=await r.json();el('micAction').textContent=r.ok?'Accepted':d.error}catch(e){el('micAction').textContent=String(e)}}
+async function micImport(){const file=el('micFile').files[0];if(!file||file.size>65536){el('micAction').textContent='Select a calibration text file up to 64 KiB';return}await micPost('import',{orientation:Number(el('micAngle').value),text:await file.text()})}
+function micStart(){micPost('capture',{seconds:Number(el('micSeconds').value)})}
+function acousticView(a,busy){if(!a)return;el('micDevice').textContent=a.devices.length?a.devices.map(d=>d.model+' · '+d.device+' · '+d.format+' · '+d.rate+' Hz · '+d.channels+' channels').join(' | '):'No supported USB microphone detected';el('micStart').disabled=!token||busy||a.active||a.devices.length!==1;el('micMonitor').disabled=!token||busy||a.active||a.devices.length!==1;el('micStop').disabled=!token||a.mode!=='monitor';el('micImport').disabled=!token||a.active;el('micProfiles').textContent=a.profiles.map(p=>p.orientation+'° · serial '+p.serial+' · Sens Factor '+p.sensitivity_factor_db+' dB · '+p.points.length+' points').join(' | ')||'No imported calibration';
+const canvas=el('micCurve'),w=Math.max(200,canvas.clientWidth),h=160,scale=window.devicePixelRatio||1;canvas.width=w*scale;canvas.height=h*scale;const c=canvas.getContext('2d');c.scale(scale,scale);c.font='11px system-ui';c.fillStyle='#a7b5c8';const left=40,right=w-12,top=10,bottom=h-20;const x=f=>left+Math.log10(f/10)/Math.log10(2000)*(right-left);const low=Math.min(-8,...a.profiles.flatMap(p=>p.points.map(v=>v[1]))),high=Math.max(4,...a.profiles.flatMap(p=>p.points.map(v=>v[1])));const y=v=>bottom-(v-low)/(high-low)*(bottom-top);c.strokeStyle='#344256';for(const f of [10,100,1000,10000,20000]){c.beginPath();c.moveTo(x(f),top);c.lineTo(x(f),bottom);c.stroke();c.fillText(String(f),Math.min(x(f),w-32),h-4)}for(let i=0;i<5;i++){const v=low+(high-low)*i/4;c.beginPath();c.moveTo(left,y(v));c.lineTo(right,y(v));c.stroke();c.fillText(v.toFixed(1),0,y(v)+4)}for(const p of a.profiles){c.strokeStyle=p.orientation===0?'#78a9ed':'#e9b55f';c.beginPath();let first=true;for(const [f,v] of p.points){if(f<10||f>20000)continue;if(first)c.moveTo(x(f),y(v));else c.lineTo(x(f),y(v));first=false}c.stroke()}
+renderMic(a);
+}
+function renderMic(a){
+const [low,high]=el('micRange').value.split(',').map(Number);
+el('micMeters').replaceChildren();
+for(const [i,m] of (a.active?a.meter||[]:a.result?.channels||a.meter||[]).entries()){
+const node=tag('article',''),bar=tag('progress','');bar.max=high-low;bar.value=Math.max(0,Math.min(high-low,m.rms_dbfs-low));
+node.append(tag('strong','Capture channel '+(i+1)),tag('p','RMS '+m.rms_dbfs+' dBFS · peak '+m.peak_dbfs+' dBFS'),bar,tag('p','Peak hold: '+(m.hold_dbfs??m.peak_dbfs)+' dBFS · clipped samples: '+m.clipped_samples));el('micMeters').append(node)}
+el('micResult').textContent=a.active?(a.mode==='monitor'?'Live monitor active':'Capturing…'):a.result?(a.result.state==='failed'?a.result.error:'Capture completed · '+a.result.frames+' frames · stored result'):'Monitor stopped · no completed capture';
+el('micStop').disabled=!token||a.mode!=='monitor';
+if(a.active)el('micMonitor').disabled=true;
+}
+async function fastMeter(){try{if(token&&!document.hidden){const r=await fetch('/api/acoustic/meter',{cache:'no-store'});if(!r.ok)throw Error('Meter HTTP '+r.status);const a=await r.json();renderMic(a);}}catch(e){el('micAction').textContent=String(e)}finally{setTimeout(fastMeter,250)}}fastMeter();
+
+let syncSelected=null;
+async function syncPost(kind,data){try{const r=await fetch('/api/sync/'+kind,{method:'POST',headers:{'Content-Type':'application/json','X-OWS-Token':token},body:JSON.stringify(data)});const d=await r.json();el('syncAction').textContent=r.ok?'Accepted':d.error;if(r.ok&&kind==='start')syncSelected=null}catch(e){el('syncAction').textContent=String(e)}}
+function startSync(purpose){const level=el('syncLevel').value;if(level!=='legacy'&&!el('syncVolumeAck').checked){el('syncAction').textContent='Reduce device/amplifier volume and confirm safe level first';return}syncPost('start',{cycles:Number(el('syncCycles').value),mic_channel:Number(el('syncMic').value),level,volume_ack:el('syncVolumeAck').checked,purpose})}
+el('syncStart').onclick=()=>startSync('timing');el('syncLevelCheck').onclick=()=>startSync('level');
+let balanceId=null;
+el('balanceApply').onclick=()=>{if(balanceId&&confirm('Apply measured attenuation to all endpoints? Then repeat the level check.'))syncPost('balance',{run_id:balanceId})};
+el('syncStop').onclick=()=>syncPost('stop',{});
+el('syncLoad').onclick=async()=>{try{const id=el('syncHistory').value;if(!id)return;const r=await fetch('/api/sync/result/'+id);if(!r.ok)throw Error('History HTTP '+r.status);syncSelected=await r.json();renderSyncResult(syncSelected)}catch(e){el('syncAction').textContent=String(e)}};
+el('replaceEndpoint').onclick=async()=>{const endpoint=el('replaceName').value.trim(),client_id=el('replaceId').value.trim();if(!endpoint||!client_id||!confirm('Replace '+endpoint+' and restart audio engine?'))return;try{const r=await fetch('/api/endpoint/replace',{method:'POST',headers:{'Content-Type':'application/json','X-OWS-Token':token},body:JSON.stringify({endpoint,client_id})});const d=await r.json();el('replaceResult').textContent=r.ok?'Saved. Connect new endpoint. Backup: '+d.backup:d.error}catch(e){el('replaceResult').textContent=String(e)}};
+let fitProfileData=null;
+async function loadFitProfiles(){try{const r=await fetch('/api/devicefit/acoustic',{cache:'no-store'});if(!r.ok)throw Error(r.status);fitProfileData=await r.json();renderFitProfiles(fitProfileData)}catch(e){el('fitAcousticState').textContent=String(e)}}
+el('fitRefresh').onclick=loadFitProfiles;
+el('fitAcousticStart').onclick=()=>{const level=el('syncLevel').value;if(level!=='legacy'&&!el('syncVolumeAck').checked){el('fitAcousticState').textContent='Confirm safe volume in Synchronisation Lab first';return}syncPost('start',{purpose:'fit',cycles:Number(el('fitCycles').value),mic_channel:Number(el('syncMic').value),level,volume_ack:el('syncVolumeAck').checked,fit_channel:Number(el('fitChannel').value),fit_phase:el('fitPhase').value});el('fitAcousticState').textContent='Request sent; follow Synchronisation Lab status'};
+function renderFitProfiles(data){const root=el('fitProfiles');root.replaceChildren();if(!data.devices.length)root.append(tag('p','No acoustic timing runs yet'));for(const d of data.devices){const article=tag('article','');article.append(tag('h3',d.player+' · '+d.qualification),tag('p',d.runs.length+' measurement runs'));const table=tag('table',''),head=tag('tr','');for(const h of ['Date / phase','Mode','Channel','Detection','Good','SD ms','Drift ms/min','Range ms','Assessment'])head.append(tag('th',h));table.append(head);for(const run of d.runs){for(const m of run.channels){const tr=tag('tr','');for(const v of [new Date(run.started*1000).toLocaleString()+' / '+run.phase,run.purpose,m.channel,m.valid+'/'+m.expected,m.good+'/'+m.expected,m.jitter_ms??'—',m.drift_ms_per_min??'—',m.range_ms??'—',m.qualification])tr.append(tag('td',typeof v==='number'?v.toFixed(2):v));table.append(tr)}}const wrap=tag('div','');wrap.style.overflowX='auto';wrap.append(table);article.append(wrap);for(const row of d.repeatability)article.append(tag('p',row.channel+' · '+row.level+' · '+row.runs+' runs · relative offset spread '+row.spread_ms+' ms'));for(const row of d.reboot_comparison||[]){const details=tag('details','');details.append(tag('summary',row.channel+' · '+row.level+' · reboot: '+row.before+' → '+row.after));for(const [name,m] of Object.entries(row.metrics))details.append(tag('p',name+': '+(m.before??'—')+' → '+(m.after??'—')+' (change '+(m.change??'—')+')'));article.append(details)}const latest=d.runs[0];if(latest){const chart=tag('canvas','');chart.style.height='240px';article.append(tag('p','Latest run · '+latest.purpose),chart);root.append(article);drawTiming(chart,latest.channels.flatMap(m=>m.series.map(p=>({channel:m.channel,cycle:p.cycle,relative_ms:p.ms}))))}else root.append(article)}}
+function drawTiming(canvas,rows){
+const w=Math.max(300,canvas.clientWidth),h=240,dpr=window.devicePixelRatio||1;canvas.width=w*dpr;canvas.height=h*dpr;const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);
+const points=rows.filter(r=>Number.isFinite(r.relative_ms));if(!points.length)return;
+const lo=Math.min(0,...points.map(r=>r.relative_ms)),hi=Math.max(1,...points.map(r=>r.relative_ms)),maxCycle=Math.max(2,...rows.map(r=>r.cycle));
+const x=c=>48+(c-1)/(maxCycle-1)*(w-64),y=v=>18+(hi-v)/(hi-lo)*(h-65);
+ctx.font='11px system-ui';ctx.fillStyle='#a7b5c8';ctx.strokeStyle='#344256';for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4;ctx.beginPath();ctx.moveTo(48,y(v));ctx.lineTo(w-16,y(v));ctx.stroke();ctx.fillText(v.toFixed(1),2,y(v)+4)}
+const names=['FL','FR','C','SL','SR','HL','HR'],colors=['#80c9ab','#d6e5ad','#ed907d','#75a9ef','#a1b9ef','#edcc79','#d7a3ef'];names.forEach((name,i)=>{ctx.strokeStyle=ctx.fillStyle=colors[i];ctx.beginPath();let last=null;for(const row of rows.filter(r=>r.channel===name)){if(!Number.isFinite(row.relative_ms)){last=null;continue}if(last===null)ctx.moveTo(x(row.cycle),y(row.relative_ms));else ctx.lineTo(x(row.cycle),y(row.relative_ms));last=row.cycle}ctx.stroke();ctx.fillText(name,48+i*(w-64)/7,h-8)});ctx.fillStyle='#a7b5c8';ctx.fillText('Cycle 1',48,h-28);ctx.fillText(String(maxCycle),w-32,h-28);ctx.fillText('ms',2,10)
+}
+function renderSyncResult(r){balanceId=null;el('balanceInfo').textContent='';el('balanceApply').disabled=true;el('syncRows').replaceChildren();el('syncInfo').textContent=r?new Date(r.started*1000).toLocaleString()+' · '+r.state+' · '+(r.error||('Preroll '+r.engine_before?.buffer_lead_ms+' ms · background '+(r.background_dbfs??'—')+' dBFS')):'No measurement yet';if(!r)return;
+const metrics=tag('div','');metrics.className='syncMetrics';const rows=r.summary||[];if(rows.length){for(const [label,value] of [['Detected',rows.reduce((a,x)=>a+x.valid,0)+' / '+rows.reduce((a,x)=>a+x.expected,0)],['Probe level',r.probe_level||'original'],['Background',(r.background_dbfs??'—')+' dBFS'],['Quality',r.quality_pass===undefined?'Not evaluated':r.quality_pass?'Passed':'Review required']]){const card=tag('article','');card.append(tag('small',label),tag('strong',value));metrics.append(card)}el('syncRows').append(metrics)}const table=tag('table',''),head=tag('tr','');for(const h of ['Channel','Detected','Relative median (ms)','Jitter SD (ms)','Range (ms)','Drift (ms/min)','Est. SNR (dB)','Good quality','Probe RMS (dBFS)'])head.append(tag('th',h));table.append(head);
+for(const row of r.summary||[]){const tr=tag('tr','');for(const v of [row.channel,row.valid+'/'+row.expected,row.median_ms??'—',row.jitter_ms??'—',row.range_ms??'—',row.drift_ms_per_min??'—',row.estimated_snr_db??'—',row.good===undefined?'—':row.good+'/'+row.expected,row.probe_rms_dbfs??'—'])tr.append(tag('td',typeof v==='number'?v.toFixed(2):v));table.append(tr)}const wrap=tag('div','');wrap.className='syncTableWrap';wrap.append(table);el('syncRows').append(wrap);if(r.quality_pass!==undefined)el('syncRows').append(tag('p',r.quality_pass?'All probes passed experimental quality thresholds':'Low-confidence or missing probes: do not apply calibration'));if(r.balance){el('balanceInfo').textContent=r.balance.eligible?'Target '+r.balance.target_dbfs+' dBFS · '+r.balance.endpoints.map(x=>x.player+': '+x.level_dbfs+' dBFS → gain '+x.gain_db+' dB').join(' | '):'Balance unavailable: '+r.balance.reason;if(r.balance.eligible&&r.state==='completed'&&Date.now()/1000-r.finished<600)balanceId=r.id}if(r.warning)el('syncRows').append(tag('p',r.warning));if(r.purpose!=='level'&&r.observations?.some(x=>x.relative_ms!==null)){const chart=tag('canvas','');chart.style.height='240px';el('syncRows').append(chart);drawTiming(chart,r.observations)}if(r.pairwise){const details=tag('details','');details.append(tag('summary','All pairwise timing comparisons'));const pairs=tag('table',''),head=tag('tr','');for(const h of ['Reference','Channel','Detected','Median (ms)','SD (ms)'])head.append(tag('th',h));pairs.append(head);for(const row of r.pairwise){const tr=tag('tr','');for(const v of [row.reference,row.channel,row.valid,row.median_ms??'—',row.sd_ms??'—'])tr.append(tag('td',v));pairs.append(tr)}const pairWrap=tag('div','');pairWrap.className='syncTableWrap';pairWrap.append(pairs);details.append(pairWrap);el('syncRows').append(details)}}
+function syncView(s,a,e,j){if(!s)return;el('syncState').textContent=s.active?s.stage:'Idle';el('syncStart').disabled=!token||s.active||a.active||e.active||j.active||!e.available;el('syncLevelCheck').disabled=el('syncStart').disabled;el('syncStop').disabled=!token||!s.active;const select=el('syncHistory'),old=select.value;const ids=s.history||[];if(Array.from(select.options).map(o=>o.value).join(',')!==ids.join(',')){select.replaceChildren();for(const id of ids){const option=tag('option',id);option.value=id;select.append(option)}if(ids.includes(old))select.value=old}const id=select.value;for(const [elid,fmt] of [['syncJSON','json'],['syncCSV','csv']]){if(id){el(elid).href='/api/sync/export/'+fmt+'/'+id;el(elid).download='synchronisation-'+id+'.'+fmt}else el(elid).removeAttribute('href')}renderSyncResult(syncSelected||s.result);el('balanceApply').disabled=!token||!balanceId||s.active||a.active||e.active||j.active}
+let currentEngine=null;
+function fillCalibration(){const n=currentEngine?.endpoints?.find(x=>x.client_id===el("calEndpoint").value);if(n){el("calGain").value=n.gain_db;el("calDelay").value=n.delay_ms}}
+el("calEndpoint").onchange=fillCalibration;
+async function calibrate(lead){try{const values=lead?{buffer_lead_ms:Number(el("calLead").value)}:{endpoint:el("calEndpoint").value,gain_db:Number(el("calGain").value),delay_ms:Number(el("calDelay").value)};const r=await fetch("/api/calibration",{method:"POST",headers:{"Content-Type":"application/json","X-OWS-Token":token},body:JSON.stringify(values)});const d=await r.json();el("calResult").textContent=r.ok?"Session settings applied":d.error;if(r.ok){currentEngine=d;fillCalibration();el("calLead").value=d.buffer_lead_ms}}catch(e){el("calResult").textContent=String(e)}}
+const colors=['#68c8b0','#78a9ed','#e9b55f','#db91c4','#9caf77','#b3a5e8'];
+function plot(id,samples,macs,key,min,max){
+ const canvas=el(id), w=Math.max(200,canvas.clientWidth),h=160,scale=window.devicePixelRatio||1;
+ canvas.width=w*scale;canvas.height=h*scale;const ctx=canvas.getContext('2d');ctx.scale(scale,scale);
+ const left=48,top=10,right=w-10,bottom=h-20;
+ ctx.font='11px system-ui';ctx.fillStyle='#a7b5c8';ctx.strokeStyle='#344256';
+ for(let i=0;i<=4;i++){const y=top+(bottom-top)*i/4;ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(right,y);ctx.stroke();ctx.fillText(Math.round(max-(max-min)*i/4),0,y+4)}
+ if(samples.length<2)return;const start=samples[0].time,end=samples.at(-1).time;
+ for(const [i,mac] of macs.entries()){ctx.strokeStyle=colors[i%colors.length];ctx.lineWidth=1.5;ctx.beginPath();let drawing=false,prev=null;
+ for(const s of samples){const v=s.stations[mac]?.[key];if(v==null||!Number.isFinite(v)){drawing=false;continue}const x=left+(s.time-start)/Math.max(1,end-start)*(right-left),y=bottom-(v-min)/(max-min)*(bottom-top);if(!drawing||s.time-prev>10)ctx.moveTo(x,y);else ctx.lineTo(x,y);drawing=true;prev=s.time}ctx.stroke()}
+}
+function telemetry(m){if(!m)return;const s=m.system;el('systemCards').replaceChildren();for(const [label,value] of [['CPU',s.cpu==null?'—':s.cpu+'%'],['RAM',s.ram?s.ram.used_mib+' / '+s.ram.total_mib+' MiB':'—'],['CPU temperature',s.temperature==null?'—':s.temperature+' °C'],['Uptime',s.uptime==null?'—':Math.floor(s.uptime/3600)+' h '+Math.floor(s.uptime%3600/60)+' m']]){const a=tag('article','');a.append(tag('small',label),tag('strong',value));el('systemCards').append(a)}
+ const macs=[...new Set(m.samples.flatMap(x=>Object.keys(x.stations)))].slice(0,16);const queues=m.samples.flatMap(x=>Object.values(x.stations).map(n=>n.send_q||0));plot('rssiChart',m.samples,macs,'rssi',-100,-20);plot('queueChart',m.samples,macs,'send_q',0,Math.max(1024,...queues));el('chartLegend').replaceChildren();for(const [i,mac] of macs.entries()){const t=tag('span',mac+'  ');t.style.color=colors[i%colors.length];el('chartLegend').append(t)}
+ el('historyRows').replaceChildren();for(const row of m.history){el('historyRows').append(tag('p',new Date(row.time*1000).toLocaleString()+' · '+row.kind+' · '+row.state+(row.test?' · '+row.test.cycles+' cycles'+(row.test.channel==null?' · all channels':' · channel '+row.test.channel):'')+(row.error?' · '+row.error:'')))}if(!m.history.length)el('historyRows').textContent='No recorded results yet';
+}
+
+async function netAction(kind){if(!token)return;if(!confirm("Apply network action: "+kind+"?"))return;try{const r=await fetch("/api/network/"+kind,{method:"POST",headers:{"Content-Type":"application/json","X-OWS-Token":token},body:JSON.stringify({mac:el("policyMac").value})});const d=await r.json();el("policyResult").textContent=r.ok?"Network action applied":d.error}catch(e){el("policyResult").textContent=String(e)}}
+async function action(kind,channel=null){try{const r=await fetch("/api/test/"+kind,{method:"POST",headers:{"Content-Type":"application/json","X-OWS-Token":token},body:JSON.stringify({cycles:Number(el("cycles").value),channel})});const d=await r.json();el("actionResult").textContent=r.ok?"Command accepted":d.error}catch(e){el("actionResult").textContent=String(e)}}
+let updateTarget=null;
+async function updateAction(action){try{const r=await fetch('/api/update/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-OWS-Token':token},body:JSON.stringify(action==='apply'?{target:updateTarget}:{})});const d=await r.json();el('updateMessage').textContent=r.ok?'Accepted; follow status below':d.error;if(r.ok){el('updateCheck').disabled=true;el('updateApply').disabled=true}}catch(e){el('updateMessage').textContent=String(e)}}
+el('updateCheck').onclick=()=>updateAction('check');
+el('updateApply').onclick=()=>{if(updateTarget&&confirm('Install checked commit? Audio endpoints will reconnect and session calibration resets.'))updateAction('apply')};
+function updateView(d){const u=d.updater||{},busy=u.running||d.test?.active||d.engine?.active||d.acoustic?.active||d.sync?.active;updateTarget=u.state==='available'&&!u.manual_required?u.target:null;el('updateState').textContent=(u.running?'Running · ':'')+(u.state||'idle')+' · installed '+(u.installed||'unknown').slice(0,12)+(u.target?' · target '+u.target.slice(0,12):'')+(u.manual_required?' · manual maintenance required':'');el('updateLog').textContent=[u.changes,u.tests,u.error].filter(Boolean).join('\n\n');el('updateCheck').disabled=!token||busy||!u.enabled;el('updateApply').disabled=!token||busy||!u.enabled||!updateTarget}
+async function refresh(){try{const response=await fetch('/api/status',{cache:'no-store'});if(!response.ok)throw Error(response.status);const d=await response.json();
+token=d.token||"";updateView(d);const j=d.test;const e=d.engine||{};currentEngine=e;if(e.available&&el("calEndpoint").options.length===0){for(const n of e.endpoints){const o=tag("option",n.name+" · "+(n.player||n.client_id));o.value=n.client_id;el("calEndpoint").append(o)}fillCalibration();el("calLead").value=e.buffer_lead_ms}el("calApply").disabled=!token||!e.available||e.active||j.active;el("leadApply").disabled=el("calApply").disabled;el('engineState').textContent=e.available?('Persistent engine · '+(e.active?'Playing':'Idle')+' · '+e.connected_count+' connected · '+(e.result?.state||'No completed test')):'Legacy test mode · '+(e.error||'Engine unavailable');el('speakerControls').replaceChildren();for(const [i,name] of ['FL','FR','C','LFE','SL','SR','HL','HR'].entries()){const b=tag('button',name);b.disabled=!token||!e.available||e.active||j.active||!e.endpoints.some(n=>n.connected&&n.channels.includes(i));b.onclick=()=>action('audio',i);const pos=[[1,1],[5,1],[3,1],[5,2],[1,5],[5,5],[2,3],[4,3]][i];b.style.gridColumn=pos[0];b.style.gridRow=pos[1];el('speakerControls').append(b)}const seat=tag('span','Listening position');seat.className='roomLabel';seat.style.gridColumn='2 / 5';seat.style.gridRow='5';el('speakerControls').append(seat);telemetry(d.monitor);acousticView(d.acoustic,j.active||e.active);syncView(d.sync,d.acoustic,e,j);el('fitAcousticStart').disabled=!token||!e.available||e.active||j.active||d.acoustic.active||d.sync.active||d.updater?.running;el('job').textContent=e.active?'Audio engine test running':j.kind?j.kind+' · '+(j.active?(j.stopping?'Stopping':'Running'):'Exit code '+j.exit_code):'No managed test';el('joblog').textContent=e.available&&(!j.active&&j.kind!=='devicefit')?(d.engine_log||''):d.test_log||'';el('audio').disabled=!token||j.active||(e.available?(e.active||!e.connected_count):d.listening!==false);el('fit').disabled=!token||j.active||e.active;el('stop').disabled=!token||(!j.active&&!e.active)||j.stopping;
+el('status').textContent=(d.listening===null?'Audio listener unknown':d.listening?'Audio listener online':'Audio listener offline')+' · '+Object.keys(d.sockets).length+' TCP peers · '+d.time;
+const p=d.network_policy||{};el('policyStatus').textContent=p.available?(p.active?'Packet filter active':'Packet filter inactive')+' · '+(p.discovery?'Discovery open':'Discovery closed')+' · Internet '+(p.internet?'on':'off'):(p.error||'Policy unavailable');el('policyMacs').textContent=(p.macs||[]).join(' · ');for(const b of el('policyControls').querySelectorAll('button'))b.disabled=!token||!p.available||!p.active||j.active||(e.available?e.active:d.listening!==false);
+el('nodes').replaceChildren();for(const n of d.endpoints){const a=tag('article','');const live=e.endpoints?.find(x=>x.client_id===n.client_id);a.append(tag('strong',n.name+' · '+(live?.player||n.player||'Unknown')),tag('p',live?(live.connected?'Connected':'Offline')+' · '+live.connects+' connects / '+live.disconnects+' disconnects':'Historical diagnostics'),tag('p','Channels: '+n.channels.join(', ')+' | ID: '+(n.client_id||'name matching')),tag('p',e.available?'Last connected: '+(live?.last_connected?new Date(live.last_connected*1000).toLocaleTimeString():'—'):'Late chunks: '+n.late_chunks_in_tail+' · disconnects: '+n.disconnects_in_tail+' (log tail)'),tag('small',e.available?'Live connection state from engine; legacy log counters are historical':n.last_summary||'No audio summary in log tail'));el('nodes').append(a)}
+const table=tag('table','');const header=tag('tr','');for(const h of ['IP / MAC','TCP','Send-Q (bytes)','RSSI','TX / RX','Retries / failed','Wi-Fi state','Policy'])header.append(tag('th',h));table.append(header);
+const rows=[...d.stations];for(const ip of Object.keys(d.sockets))if(!rows.some(s=>s.ip===ip))rows.push({ip});for(const s of rows){const t=d.sockets[s.ip];const tr=tag('tr','');for(const v of [(s.ip||'Unknown IP')+' / '+(s.mac||'—'),t?'Connected':'—',t?t.send_q:'—',s.signal||'—',(s['tx bitrate']||'—')+' / '+(s['rx bitrate']||'—'),(s['tx retries']||'—')+' / '+(s['tx failed']||'—'),s.authorized==='yes'?'Authorized':s.associated==='yes'?'Associated':'Unknown / pending',p.active&&s.mac?((p.macs||[]).includes(s.mac)?'Approved MAC':'Restricted'):'—'])tr.append(tag('td',v));table.append(tr)}el('network').replaceChildren(table);el('events').textContent=d.events.join('\n')||'No matching events';el('errors').textContent=Object.entries(d.errors).filter(([k,v])=>v).map(([k,v])=>k+': '+v).join(' | ');
+}catch(e){el('status').textContent='Dashboard refresh failed: '+e}finally{setTimeout(refresh,3000)}}refresh();
+</script></html>"""
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config", type=Path, required=True)
+    p.add_argument("--log", type=Path, required=True)
+    p.add_argument("--interface", default="wlp2s0")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8098)
+    p.add_argument("--enable-tests", action="store_true", help="Requires a password")
+    p.add_argument("--password-file", type=Path, help="Private file containing the dashboard password")
+    a = p.parse_args()
+    with a.config.open("rb") as f:
+        config = tomllib.load(f)
+    from dashboard_test_controller import TestController
+    from engine_client import engine_request, engine_status
+    from control_center import Monitor
+    from acoustic_lab import AcousticLab
+    acoustic = AcousticLab(Path.home() / ".local/share/opensurround/acoustic")
+    monitor = Monitor(Path.home() / ".local/share/opensurround/history.sqlite3")
+    engine_socket = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "opensurround" / "engine.sock"
+    from synchronisation_lab import SyncLab
+    sync = SyncLab(acoustic, engine_socket, acoustic.directory / "measurements")
+    password = os.environ.get("OWS_DASHBOARD_PASSWORD", "")
+    if a.password_file:
+        try:
+            with a.password_file.open("r", encoding="utf-8") as secret:
+                if os.fstat(secret.fileno()).st_mode & 0o077:
+                    p.error("Password file must not be accessible to group or other users")
+                password = secret.read(4097).rstrip("\n")
+                if len(password) > 4096:
+                    p.error("Password file too large")
+        except OSError as exc:
+            p.error(f"Cannot read password file: {exc}")
+    import ipaddress
+    if a.enable_tests and a.host != "localhost":
+        try:
+            address = ipaddress.IPv4Address(a.host)
+        except ValueError:
+            p.error("Test controls require an explicit local IPv4 bind address")
+        if not (address.is_loopback or any(address in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+            p.error("Test controls require loopback or a private LAN address")
+    allowed_hosts = {f"{a.host}:{a.port}"}
+    if a.host in ("127.0.0.1", "localhost"):
+        allowed_hosts.update((f"127.0.0.1:{a.port}", f"localhost:{a.port}"))
+    allowed_origins = {"http://" + host for host in allowed_hosts}
+    if a.enable_tests and len(password) < 16:
+        p.error("Set a dashboard password of at least 16 characters")
+    expected = "Basic " + base64.b64encode(("ows:" + password).encode()).decode()
+    token = secrets.token_urlsafe(32)
+    controller = TestController(Path(__file__).resolve().parents[1], a.config, config["server"]["port"], Path(__file__).resolve().parents[1] / "dashboard-runs", run)
+    import dashboard_updater as updater
+    update_root = Path(__file__).resolve().parents[1]
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(40)
+
+        def authorized(self):
+            if a.enable_tests and self.headers.get("Host") not in allowed_hosts:
+                self.send_error(403)
+                return False
+            if not a.enable_tests or hmac.compare_digest(self.headers.get("Authorization", "").encode(), expected.encode()):
+                return True
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="OpenSurround"')
+            self.end_headers()
+            return False
+
+        def reply_json(self, data, status=200):
+            body = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if not self.authorized():
+                return
+            if self.headers.get("Origin") not in allowed_origins:
+                self.reply_json({"error": "Invalid origin"}, 403)
+                return
+            if not a.enable_tests or not hmac.compare_digest(self.headers.get("X-OWS-Token", "").encode(), token.encode()):
+                self.reply_json({"error": "Test controls disabled or invalid token"}, 403)
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= (150000 if self.path == "/api/acoustic/import" else 1024):
+                    raise ValueError("Invalid request length")
+                data = json.loads(self.rfile.read(size))
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid request")
+                if self.path in ("/api/update/check","/api/update/apply"):
+                    with controller.lock:
+                        if not a.password_file or sync.active or acoustic.active or controller.status()["active"]:
+                            raise RuntimeError("Updater requires password file and idle services")
+                        engine = engine_request(engine_socket)
+                        if engine.get("active"):
+                            raise RuntimeError("Stop audio first")
+                        action = self.path.rsplit("/",1)[1]
+                        if action == "apply":
+                            checked = updater.status()
+                            if checked.get("state")!="available" or checked.get("target")!=data.get("target") or checked.get("manual_required"):
+                                raise ValueError("Check for updates first")
+                        result = updater.start(update_root,action,data.get("target"),a.host,a.port,a.password_file,engine_socket)
+                    self.reply_json(result)
+                    return
+                if updater.active():
+                    raise RuntimeError("Software update in progress")
+                if self.path == "/api/endpoint/replace":
+                    from endpoint_manager import replace_endpoint
+                    with controller.lock:
+                        if sync.active or acoustic.active or controller.status()["active"]:
+                            raise RuntimeError("Stop all measurements first")
+                        result = replace_endpoint(a.config,engine_socket,data.get("endpoint"),data.get("client_id"))
+                        with a.config.open("rb") as f:
+                            updated = tomllib.load(f)
+                        config.clear()
+                        config.update(updated)
+                    self.reply_json(result)
+                    return
+                if self.path == "/api/sync/start":
+                    with controller.lock:
+                        if controller.status()["active"]:
+                            raise RuntimeError("Stop diagnostics first")
+                        level = data.get("level","legacy")
+                        if level != "legacy" and data.get("volume_ack") is not True:
+                            raise ValueError("Confirm safe listening volume first")
+                        sync.start(data.get("cycles",3),data.get("mic_channel",0),level,data.get("purpose","timing"),data.get("fit_channel"),data.get("fit_phase","unlabelled"))
+                    self.reply_json({"accepted":True})
+                    return
+                if self.path == "/api/sync/balance":
+                    with controller.lock:
+                        if controller.status()["active"]:
+                            raise RuntimeError("Stop diagnostics first")
+                        result = sync.apply_balance(data.get("run_id",""))
+                    self.reply_json(result)
+                    return
+                if self.path == "/api/sync/stop":
+                    sync.stop()
+                    self.reply_json({"accepted":True})
+                    return
+                if self.path == "/api/acoustic/import":
+                    self.reply_json(acoustic.import_profile(data.get("text"), data.get("orientation")))
+                    return
+                if self.path == "/api/acoustic/stop":
+                    acoustic.stop_monitor()
+                    self.reply_json({"accepted":True})
+                    return
+                if self.path == "/api/acoustic/monitor":
+                    with controller.lock:
+                        engine = engine_status(engine_socket)
+                        if controller.status()["active"] or engine.get("active"):
+                            raise RuntimeError("Stop audio before starting monitor")
+                        acoustic.start_monitor()
+                    self.reply_json({"accepted":True})
+                    return
+                if self.path == "/api/acoustic/capture":
+                    with controller.lock:
+                        engine = engine_status(engine_socket)
+                        if controller.status()["active"] or engine.get("active"):
+                            raise RuntimeError("Stop audio before noise-floor capture")
+                        acoustic.start(data.get("seconds",10))
+                    self.reply_json({"accepted":True})
+                    return
+                if self.path == "/api/calibration":
+                    with controller.lock:
+                        if sync.active or controller.status()["active"]:
+                            raise RuntimeError("Stop diagnostic and synchronization tests first")
+                        result = engine_request(engine_socket, "settings", values=data)
+                    self.reply_json(result)
+                    return
+                if self.path.startswith("/api/network/"):
+                    kind = self.path.removeprefix("/api/network/")
+                    if kind not in POLICY_ACTIONS:
+                        self.reply_json({"error": "Unknown network action"}, 404)
+                        return
+                    with controller.lock:
+                        listener, err = run("ss", "-ltnH", f"( sport = :{config['server']['port']} )")
+                        engine = engine_status(engine_socket)
+                        if sync.active or controller.status()["active"] or err or (engine.get("active") if engine.get("available") else bool(listener.strip())):
+                            raise RuntimeError("Stop audio and diagnostic tests before changing network policy")
+                        self.reply_json(network_policy(kind, data.get("mac", "")))
+                    return
+                kind = self.path.removeprefix("/api/test/")
+                if self.path not in ("/api/test/audio", "/api/test/devicefit", "/api/test/stop"):
+                    self.reply_json({"error": "Unknown action"}, 404)
+                    return
+                with controller.lock:
+                    engine = engine_status(engine_socket)
+                    if sync.active:
+                        if kind == "stop":
+                            sync.stop()
+                            self.reply_json({"accepted":True})
+                            return
+                        raise RuntimeError("Synchronization in progress")
+                    if acoustic.active and kind != "stop":
+                        raise RuntimeError("Acoustic capture in progress")
+                    if kind == "audio" and engine.get("available"):
+                        if controller.status()["active"]:
+                            raise RuntimeError("Diagnostic test already running")
+                        result = engine_request(engine_socket, "start", cycles=data.get("cycles", 2), channel=data.get("channel"))
+                    elif kind == "stop" and engine.get("active"):
+                        result = engine_request(engine_socket, "stop")
+                    elif kind == "devicefit" and engine.get("active"):
+                        raise RuntimeError("Stop audio first")
+                    elif kind == "audio" and data.get("channel") is not None:
+                        raise RuntimeError("Individual tests require persistent engine")
+                    else:
+                        result = controller.stop() if kind == "stop" else controller.start(kind, data.get("cycles", 2))
+                self.reply_json(result)
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                self.reply_json({"error": str(exc)}, 409)
+
+        def do_GET(self):
+            if not self.authorized():
+                return
+            if self.path == "/":
+                body, mime = HTML.encode(), "text/html; charset=utf-8"
+            elif self.path in ("/api/devicefit/acoustic","/api/devicefit/acoustic/export"):
+                from devicefit_acoustic import profile, public_profile
+                result = profile(sync.directory)
+                if self.path.endswith("/export"):
+                    result = public_profile(result)
+                self.reply_json(result)
+                return
+            elif self.path.startswith("/api/sync/result/"):
+                try:
+                    self.reply_json(sync.read(self.path.rsplit("/",1)[1]))
+                except (ValueError,OSError):
+                    self.send_error(404)
+                return
+            elif self.path.startswith("/api/sync/export/"):
+                try:
+                    _,_,_,_,fmt,run_id = self.path.split("/")
+                    if fmt == "json":
+                        body, mime = json.dumps(sync.read(run_id),indent=2).encode(), "application/json"
+                    elif fmt == "csv":
+                        body, mime = sync.csv(run_id).encode(), "text/csv; charset=utf-8"
+                    else:
+                        raise ValueError("Invalid export")
+                except (ValueError,OSError):
+                    self.send_error(404)
+                    return
+            elif self.path == "/api/acoustic/meter":
+                self.reply_json(acoustic.meter_status())
+                return
+            elif self.path == "/api/status":
+                job = controller.status()
+                active_log = Path(job["log"]) if job["kind"] == "audio" and job["log"] else a.log
+                data = snapshot(config, active_log, a.interface)
+                try:
+                    policy = network_policy()
+                except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                    policy = {"available": False, "error": str(exc)}
+                engine = engine_status(engine_socket)
+                engine_log = ""
+                if engine.get("available"):
+                    engine_log, _ = run("journalctl", "--user", "-u", "opensurround-engine.service", "-n", "50", "--no-pager", "-o", "short-iso")
+                data.update(test=job, test_log=controller.tail(), token=token if a.enable_tests else None, network_policy=policy, engine=engine, engine_log=engine_log)
+                data["monitor"] = monitor.snapshot(data)
+                data["acoustic"] = acoustic.status()
+                data["sync"] = sync.status()
+                update_status = updater.status()
+                try:
+                    installed = updater.git(update_root,"rev-parse","HEAD",timeout=3)
+                except Exception:
+                    installed = "unknown"
+                data["updater"] = {**update_status,"installed":installed,"running":updater.active(),"enabled":bool(a.enable_tests and a.password_file)}
+                body, mime = json.dumps(data).encode(), "application/json"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    print(f"OpenSurround dashboard: http://{a.host}:{a.port}", flush=True)
+    with ThreadingHTTPServer((a.host, a.port), Handler) as server:
+        try:
+            server.serve_forever()
+        finally:
+            sync.stop()
+            acoustic.stop_monitor()
+            controller.stop()
+
+if __name__ == "__main__":
+    main()

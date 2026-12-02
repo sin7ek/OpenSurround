@@ -1,0 +1,383 @@
+"""Persistent reference engine; control is local to the service user."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import signal
+import time
+import math
+from dataclasses import replace
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+from aiosendspin.server import AudioFormat
+
+from .config import load_config
+from .sync_signal import sync_pcm, level_pcm, fit_pcm, CHANNELS, PEAK_LEVELS, MAX_CYCLES
+from .routing import gain_int16, split_int16_interleaved
+from .server import create_server, _approve_encrypted_client, _make_feeder
+
+LOG = logging.getLogger("opensurround.engine")
+
+
+class Engine:
+    def __init__(self, config, server):
+        if not config.strict_client_ids:
+            raise ValueError("Persistent engine requires distinct explicit client IDs")
+        if any(not 0 <= c < 8 for ep in config.endpoints for c in ep.source_channels):
+            raise ValueError("Reference engine requires channels 0–7")
+        if not 5 <= config.chunk_ms <= 100 or not 100 <= config.buffer_lead_ms <= 3000:
+            raise ValueError("Invalid reference engine timing")
+        self.config = config
+        self.server = server
+        self.channels = {ep.match_client_id: uuid4() for ep in config.endpoints}
+        self.group = None
+        self.task = None
+        self.lock = asyncio.Lock()
+        self.previous = {}
+        self.names = {}
+        self.stats = {ep.match_client_id: {"connects": 0, "disconnects": 0,
+                     "last_connected": None, "last_disconnected": None} for ep in config.endpoints}
+        self.result = None
+        self.started = None
+        self.test = None
+
+    def connected(self):
+        return {str(c.client_id): c for c in self.server.connected_clients
+                if str(c.client_id) in self.channels and c.is_connected}
+
+    async def reconcile(self):
+        clients = self.connected()
+        for cid, stat in self.stats.items():
+            current = clients.get(cid)
+            connection = current.connection if current else None
+            previous = self.previous.get(cid)
+            if connection is previous:
+                continue
+            if previous is not None:
+                stat["disconnects"] += 1
+                stat["last_disconnected"] = time.time()
+            if connection is not None:
+                self.names[cid] = current.name
+                stat["connects"] += 1
+                stat["last_connected"] = time.time()
+                if self.config.auto_trust_unpaired:
+                    await _approve_encrypted_client(self.server, current)
+            self.previous[cid] = connection
+
+        # Do not recreate an empty group mid-playback: losing all players ends
+        # this test rather than starting an unrelated timeline.
+        if self.group is None or not self.group.clients:
+            if self.task and not self.task.done():
+                return
+            self.group = next(iter(clients.values())).group if clients else None
+        if self.group is not None:
+            for client in clients.values():
+                if client not in self.group.clients:
+                    await self.group.add_client(client)
+                    LOG.info("Endpoint joined group: %s (%s)", client.name, client.client_id)
+
+    def status(self):
+        clients = self.connected()
+        active = self.task is not None and not self.task.done()
+        rows = []
+        for ep in self.config.endpoints:
+            cid = ep.match_client_id
+            client = clients.get(cid)
+            rows.append({"name": ep.name, "client_id": cid,
+                         "player": client.name if client else self.names.get(cid, ep.match_name),
+                         "connected": client is not None,
+                         "in_group": bool(client and self.group and client in self.group.clients),
+                         "channels": ep.source_channels, "gain_db":ep.gain_db,
+                         "delay_ms":ep.delay_ms, **self.stats[cid]})
+        return {"available": True, "active": active, "test": self.test,
+                "started": self.started, "result": self.result,
+                "endpoints": rows, "connected_count": len(clients),
+                "buffer_lead_ms": self.config.buffer_lead_ms, "chunk_ms": self.config.chunk_ms}
+
+    async def settings(self, values):
+        """Apply validated session-only calibration between playback tests."""
+        async with self.lock:
+            if self.task and not self.task.done():
+                raise RuntimeError("Stop audio before changing settings")
+            if not isinstance(values, dict):
+                raise ValueError("Expected settings object")
+            if set(values)-{"endpoint","gain_db","delay_ms","buffer_lead_ms"}:
+                raise ValueError("Unknown settings")
+            config = self.config
+            if "buffer_lead_ms" in values:
+                lead = values["buffer_lead_ms"]
+                if type(lead) is not int or not 100 <= lead <= 3000:
+                    raise ValueError("Preroll must be 100–3000 ms")
+                config = replace(config, buffer_lead_ms=lead)
+            if "endpoint" in values:
+                cid = values["endpoint"]
+                if cid not in self.channels:
+                    raise ValueError("Unknown endpoint")
+                gain, delay = values.get("gain_db"), values.get("delay_ms")
+                if type(gain) not in (int,float) or not math.isfinite(gain) or not -30 <= gain <= 0:
+                    raise ValueError("Gain must be -30 to 0 dB")
+                if type(delay) not in (int,float) or not math.isfinite(delay) or not 0 <= delay <= 200:
+                    raise ValueError("Delay must be 0–200 ms")
+                config = replace(config, endpoints=tuple(
+                    replace(ep,gain_db=float(gain),delay_ms=float(delay)) if ep.match_client_id==cid else ep
+                    for ep in config.endpoints))
+            elif "gain_db" in values or "delay_ms" in values:
+                raise ValueError("Select endpoint")
+            self.config = config
+            return self.status()
+
+    async def balance(self, expected, gains):
+        """Atomically apply attenuation only, against measured configuration."""
+        async with self.lock:
+            if self.task and not self.task.done():
+                raise RuntimeError("Stop playback before balancing")
+            current = self.status()["endpoints"]
+            signature = {ep["client_id"]: [list(ep["channels"]), ep["gain_db"], ep["delay_ms"]] for ep in current}
+            if expected != signature or set(gains) != set(signature):
+                raise ValueError("Endpoint configuration changed; measure again")
+            if any(not ep["connected"] for ep in current):
+                raise RuntimeError("All endpoints must be connected")
+            for cid, gain in gains.items():
+                if type(gain) not in (int,float) or not math.isfinite(gain) or not -30 <= gain <= signature[cid][1]:
+                    raise ValueError("Balance requires attenuation within -30 to 0 dB")
+            self.config = replace(self.config, endpoints=tuple(replace(ep,gain_db=float(gains[ep.match_client_id])) for ep in self.config.endpoints))
+            return self.status()
+
+    async def start(self, cycles=2, channel=None, mode="tone", level="legacy"):
+        if not isinstance(level,str) or level not in PEAK_LEVELS:
+            raise ValueError("Invalid probe level")
+        if mode not in ("tone", "sync", "level", "fit"):
+            raise ValueError("Invalid test mode")
+        if mode in ("sync","level") and (type(cycles) is not int or not 2 <= cycles <= MAX_CYCLES or channel is not None):
+            raise ValueError("Invalid synchronization test")
+        if mode == "fit" and (type(cycles) is not int or not 5<=cycles<=MAX_CYCLES or type(channel) is not int or channel not in CHANNELS):
+            raise ValueError("DeviceFit requires a non-LFE channel and 5–20 cycles")
+        if mode == "level" and cycles != 3:
+            raise ValueError("Level calibration requires three cycles")
+        if type(cycles) is not int or not 1 <= cycles <= 20:
+            raise ValueError("Cycles must be 1–20")
+        if channel is not None and (type(channel) is not int or not 0 <= channel < 8):
+            raise ValueError("Invalid speaker channel")
+        async with self.lock:
+            if self.task and not self.task.done():
+                raise RuntimeError("Audio test already running")
+            await self.reconcile()
+            if not self.connected() or not self.group:
+                raise RuntimeError("No configured endpoints connected")
+            if channel is not None and not any(
+                ep.match_client_id in self.connected() and channel in ep.source_channels
+                for ep in self.config.endpoints
+            ):
+                raise RuntimeError("Selected speaker endpoint is offline")
+            if mode in ("sync","level"):
+                available = [ch for ep in self.config.endpoints if ep.match_client_id in self.connected() for ch in ep.source_channels]
+                if any(available.count(ch) != 1 for ch in CHANNELS):
+                    raise RuntimeError("Synchronization requires all seven uniquely routed non-LFE channels online")
+            if mode == "fit" and sum(channel in ep.source_channels for ep in self.config.endpoints)!=1:
+                raise ValueError("DeviceFit channel must be uniquely routed")
+            self.started = time.time()
+            self.result = None
+            self.test = {"cycles": cycles, "channel": channel, "mode":mode, "level":level}
+            self.task = asyncio.create_task(self.play(cycles, channel, mode, level))
+            return self.status()
+
+    async def stop(self):
+        async with self.lock:
+            if self.task and not self.task.done():
+                self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+            return self.status()
+
+    async def play(self, cycles, channel, mode="tone", level="legacy"):
+        group = self.group
+        stream = None
+        try:
+            # Generate bounded PCM on demand; no temporary WAV or shell subprocess.
+            rate = 48000
+            chunk_frames = round(rate * self.config.chunk_ms / 1000)
+            routes = {ep.name: ep.source_channels for ep in self.config.endpoints}
+            if any(not 0 <= c < 8 for route in routes.values() for c in route):
+                raise ValueError("Reference tests require channels 0–7")
+            fmts = {ep.name: AudioFormat(sample_rate=rate, bit_depth=16,
+                        channels=len(ep.source_channels), sample_type="int")
+                    for ep in self.config.endpoints}
+            feeders = {ep.name: _make_feeder(ep, rate, chunk_frames)
+                       for ep in self.config.endpoints}
+            stream = group.start_stream(channel_resolver=lambda cid: self.channels[cid])
+            # All configured channels are committed, even for missing endpoints,
+            # so late joiners have a timeline and a PCM cache.
+            loop = asyncio.get_running_loop()
+            preroll = max(1, self.config.buffer_lead_ms // self.config.chunk_ms)
+            pace = None
+            count = 0
+            next_reconcile = 0.0
+            generator = (fit_pcm(cycles, channel, chunk_frames, level) if mode == "fit" else
+                         level_pcm(cycles, chunk_frames, level) if mode == "level" else
+                         sync_pcm(cycles, chunk_frames, level) if mode == "sync" else test_pcm(cycles, channel, chunk_frames))
+            for raw in generator:
+                if loop.time() >= next_reconcile:
+                    await self.reconcile()
+                    if mode == "fit" and not any(ep.match_client_id in self.connected() and channel in ep.source_channels for ep in self.config.endpoints):
+                        raise RuntimeError("DeviceFit endpoint disconnected")
+                    if mode in ("sync","level") and any(ep.match_client_id not in self.connected() for ep in self.config.endpoints if any(ch in CHANNELS for ch in ep.source_channels)):
+                        raise RuntimeError("Endpoint disconnected during synchronization")
+                    next_reconcile = loop.time() + 0.25
+                if stream.is_stopped or not group.clients:
+                    raise RuntimeError("Playback group ended")
+                split = split_int16_interleaved(raw, 8, routes)
+                for ep in self.config.endpoints:
+                    feeder = feeders[ep.name]
+                    feeder.feed(gain_int16(split[ep.name], ep.gain_db))
+                    chunk = feeder.pull()
+                    if chunk is not None:
+                        stream.prepare_audio(chunk, fmts[ep.name],
+                                             channel_id=self.channels[ep.match_client_id])
+                await stream.commit_audio()
+                count += 1
+                if count <= preroll:
+                    continue
+                if pace is None:
+                    pace = loop.time()
+                due = pace + (count-preroll)*self.config.chunk_ms/1000
+                now = loop.time()
+                if due > now:
+                    await asyncio.sleep(due-now)
+                else:
+                    pace = now-(count-preroll)*self.config.chunk_ms/1000
+            for ep in self.config.endpoints:
+                chunk = feeders[ep.name].pull_final()
+                if chunk is not None:
+                    stream.prepare_audio(chunk, fmts[ep.name],
+                                         channel_id=self.channels[ep.match_client_id])
+            await stream.commit_audio()
+            await asyncio.sleep(self.config.buffer_lead_ms/1000 + 1)
+            self.result = {"state": "completed", "finished": time.time()}
+        except asyncio.CancelledError:
+            self.result = {"state": "stopped", "finished": time.time()}
+            raise
+        except Exception as exc:
+            LOG.exception("Audio test failed")
+            self.result = {"state": "failed", "error": str(exc), "finished": time.time()}
+        finally:
+            if stream is not None:
+                await group.stop()
+
+
+def test_pcm(cycles, channel, chunk_frames):
+    """Existing identification pattern: 1 s tone, 0.5 s silence, sync pulse."""
+    rate = 48000
+    freqs = (440, 554, 659, 73, 784, 988, 1175, 1397)
+    selected = range(8) if channel is None else (channel,)
+    t = np.arange(rate, dtype=np.float64) / rate
+    envelope = np.minimum(1, np.minimum(t, 1-t)*100)
+    blocks = []
+    for c in selected:
+        frames = np.zeros((rate + rate//2, 8), dtype="<i2")
+        frames[:rate, c] = (3000 * envelope * np.sin(2*np.pi*freqs[c]*t)).astype("<i2")
+        blocks.append(frames.tobytes())
+    if channel is None:
+        frames = np.zeros((rate, 8), dtype="<i2")
+        frames[2400:2408, :] = np.arange(6000, 0, -750)[:, None]
+        blocks.append(frames.tobytes())
+    cycle = b"".join(blocks)
+    size = chunk_frames*16
+    pending = b""
+    for _ in range(cycles):
+        pending += cycle
+        end = len(pending) // size * size
+        for offset in range(0, end, size):
+            yield pending[offset:offset+size]
+        pending = pending[end:]
+    if pending:
+        yield pending.ljust(size, b"\0")
+
+
+async def serve(config_path, socket_path):
+    config = load_config(config_path)
+    server = await create_server(config)
+    engine = Engine(config, server)
+    socket_path = Path(socket_path)
+    listener = None
+    owns_socket = False
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, shutdown.set)
+
+    async def request(reader, writer):
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=3)
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("Expected object")
+            action = data.get("action")
+            if action == "status":
+                response = engine.status()
+            elif action == "start":
+                response = await engine.start(data.get("cycles", 2), data.get("channel"), data.get("mode","tone"), data.get("level","legacy"))
+            elif action == "balance":
+                response = await engine.balance(data.get("expected"), data.get("gains"))
+            elif action == "settings":
+                response = await engine.settings(data.get("values"))
+            elif action == "stop":
+                response = await engine.stop()
+            else:
+                raise ValueError("Unknown action")
+        except Exception as exc:
+            response = {"error": str(exc)}
+        try:
+            writer.write(json.dumps(response).encode() + b"\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    try:
+        # Bind the audio port first: another running engine cannot have its
+        # socket removed by a failed second instance.
+        await server.start_server(port=config.port, host=config.host, discover_clients=False)
+        socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if socket_path.exists():
+            if not socket_path.is_socket():
+                raise RuntimeError("Control path is not a socket")
+            socket_path.unlink()
+        listener = await asyncio.start_unix_server(request, path=str(socket_path), limit=4096)
+        owns_socket = True
+        os.chmod(socket_path, 0o600)
+        LOG.info("Persistent engine ready: %s:%s", config.host, config.port)
+        while not shutdown.is_set():
+            if not engine.task or engine.task.done():
+                async with engine.lock:
+                    await engine.reconcile()
+            try:
+                await asyncio.wait_for(shutdown.wait(), timeout=0.25)
+            except TimeoutError:
+                pass
+    finally:
+        if listener:
+            listener.close()
+            await listener.wait_closed()
+        try:
+            await engine.stop()
+        finally:
+            await server.close()
+        if owns_socket:
+            socket_path.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--socket", required=True)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    asyncio.run(serve(args.config, args.socket))
+
+
+if __name__ == "__main__":
+    main()

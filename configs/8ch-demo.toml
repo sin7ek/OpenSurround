@@ -1,0 +1,27 @@
+# Explicit PCM order: FL FR C LFE SL SR HL HR (not an Atmos bitstream).
+[server]
+name = "OpenSurround 5.1.2"
+host = "10.77.0.1"
+port = 8927
+auto_trust_unpaired = true
+persist_pairings = false
+
+[audio]
+chunk_ms = 20
+buffer_lead_ms = 1000
+
+[endpoints.front]
+match_name = "DEVICE_A"
+source_channels = [0, 1]
+
+[endpoints.rear]
+match_name = "DEVICE_B"
+source_channels = [4, 5]
+
+[endpoints.center-sub]
+match_name = "DEVICE_C"
+source_channels = [2, 3]
+
+[endpoints.height]
+match_name = "DEVICE_D"
+source_channels = [6, 7]

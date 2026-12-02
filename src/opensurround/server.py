@@ -7,6 +7,9 @@ from uuid import UUID, uuid4
 from aiosendspin.noise.keys import Identity
 from aiosendspin.noise.trust_store import FileServerPairingStore, InMemoryServerPairingStore
 from aiosendspin.server import AudioFormat, SendspinServer
+from aiosendspin.server.compliance import ClientComplianceError
+from aiohttp import web
+from ipaddress import ip_address, ip_network
 
 from .config import Config, EndpointConfig
 from .routing import ChunkFeeder, gain_int16, split_int16_interleaved
@@ -30,11 +33,18 @@ async def _wait_for_named_clients(server: SendspinServer, config: Config, timeou
         connected = server.connected_clients
         found = {}
         for ep in config.endpoints:
-            needle = ep.match_name.casefold()
-            matches = [c for c in connected if needle in (c.name or "").casefold()]
+            if ep.match_client_id:
+                matches = [c for c in connected if str(c.client_id) == ep.match_client_id]
+            else:
+                needle = ep.match_name.casefold()
+                matches = [c for c in connected if needle and needle in (c.name or "").casefold()]
             if len(matches) == 1:
                 found[ep.name] = matches[0]
         if len(found) == len(config.endpoints):
+            if len({c.client_id for c in found.values()}) != len(found):
+                raise ValueError("Multiple endpoints selected the same client; use unique client IDs")
+            for name, client in found.items():
+                _LOG.info("Endpoint %s matched %s (%s)", name, client.name, client.client_id)
             return found
         if asyncio.get_running_loop().time() >= deadline:
             visible = [f"{c.name} ({c.client_id})" for c in connected]
@@ -52,35 +62,80 @@ def _make_feeder(ep: EndpointConfig, sample_rate: int, frames_per_chunk: int) ->
     return feeder
 
 
-async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -> None:
+async def _approve_encrypted_client(server, client) -> None:
+    """Never create authenticated trust records for plaintext transition clients."""
+    connection = client.connection
+    if connection is None:
+        return
+    if not connection.is_encrypted:
+        _LOG.warning(
+            "Endpoint %s uses unauthenticated transition mode; not creating a trust record",
+            client.client_id,
+        )
+        return
+    await server.trust_unpaired(client.client_id, approved_roles={"player"})
+
+
+class RestrictedSendspinServer(SendspinServer):
+    """Reject unregistered identities before they enter the client registry."""
+    def __init__(self, *args, allowed_ids, dedicated_ap=False, **kwargs):
+        self.allowed_ids = frozenset(allowed_ids)
+        self.dedicated_ap = dedicated_ap
+        super().__init__(*args, **kwargs)
+
+    def get_or_create_client(self, client_id):
+        if client_id not in self.allowed_ids:
+            _LOG.warning("Rejecting unregistered Sendspin client ID %r", client_id[:128])
+            raise ClientComplianceError("Unregistered OpenSurround client")
+        return super().get_or_create_client(client_id)
+
+    async def on_client_connect(self, request):
+        if self.dedicated_ap:
+            try:
+                allowed = ip_address(request.remote or "") in ip_network("10.77.0.0/24")
+            except ValueError:
+                allowed = False
+            if not allowed:
+                _LOG.warning("Rejecting peer outside dedicated AP subnet: %r", request.remote)
+                raise web.HTTPForbidden()
+        return await super().on_client_connect(request)
+
+
+async def create_server(config: Config, state_dir: str = ".opensurround") -> SendspinServer:
     loop = asyncio.get_running_loop()
     state = Path(state_dir)
     identity = _load_or_create_identity(state / "identity.key")
     if config.persist_pairings:
         pairing_store = await FileServerPairingStore.open(state / "pairings.json")
     else:
-        # In-memory pairing store: every run starts clean. Persistent records break
-        # subsequent runs with unencrypted (transition-mode) clients such as
-        # Kiosk Satellite: once "known", an unencrypted connection claiming that
-        # client_id is rejected as a possible identity spoof.
+        # Ephemeral authenticated pairing records. Plaintext clients must never
+        # be registered as trusted-unpaired, even with an in-memory store.
         pairing_store = InMemoryServerPairingStore()
-    server = SendspinServer(
+    server_class = RestrictedSendspinServer if config.strict_client_ids else SendspinServer
+    restriction = {"allowed_ids": [ep.match_client_id for ep in config.endpoints], "dedicated_ap": config.host == "10.77.0.1"} if config.strict_client_ids else {}
+    server = server_class(
         loop,
         identity,
         config.server_name,
         pairing_store=pairing_store,
         allow_noncompliant_clients=True,
         allow_unencrypted=True,
+        **restriction,
     )
-    await server.start_server(port=config.port, host=config.host, discover_clients=True)
-    _LOG.info("Sendspin server listening on %s:%s", config.host, config.port)
-    _LOG.info("Point Kiosk Satellite Sendspin 'Server' to <this-host>:%s if discovery picks Music Assistant instead.", config.port)
+    return server
 
+
+async def run(config: Config, wav_path: str, state_dir: str = ".opensurround") -> None:
+    loop = asyncio.get_running_loop()
+    server = await create_server(config, state_dir)
     try:
+        await server.start_server(port=config.port, host=config.host, discover_clients=not config.strict_client_ids)
+        _LOG.info("Sendspin server listening on %s:%s", config.host, config.port)
+        _LOG.info("Connect SendspinLite-OWS to ws://%s:%s/sendspin", config.host, config.port)
         clients = await _wait_for_named_clients(server, config)
         if config.auto_trust_unpaired:
             for client in clients.values():
-                await server.trust_unpaired(client.client_id, approved_roles={"player"})
+                await _approve_encrypted_client(server, client)
             await asyncio.sleep(1.0)
 
         leader = next(iter(clients.values()))
