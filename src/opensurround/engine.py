@@ -255,7 +255,13 @@ class Engine:
             stream = group.start_stream(channel_resolver=lambda cid: self.channels[cid])
             monitor.begin(loop.time())
             nominal_origin=None
-            for raw in generator:
+            iterator=iter(generator)
+            while True:
+                generate_start=loop.time()
+                try:
+                    raw=next(iterator)
+                except StopIteration:
+                    break
                 ready=loop.time()
                 if loop.time() >= next_reconcile:
                     await self.reconcile()
@@ -283,7 +289,7 @@ class Engine:
                 if count==preroll:
                     nominal_origin=end
                 nominal_due=nominal_origin+(count-preroll)*self.config.chunk_ms/1000 if nominal_origin is not None else None
-                monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp)
+                monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((ready-generate_start)*1000,3))
                 count += 1
                 if count <= preroll:
                     continue
