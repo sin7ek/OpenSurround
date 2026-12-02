@@ -24,7 +24,7 @@ Five-minute run: 172,800,000 stereo frames total; 691.2 MB PCM; all 12 reference
 
 ## Roadmap / next gates
 
-1. Validate Hardware Health II migration, service restart, data accumulation, missing-sensor behavior, browser charts, and benchmark JSON; run pytest.
+1. Validate Hardware Health II finalisation: service accounting, disk rates, threshold warnings, low-load estimate, migration, service restart, data accumulation, missing-sensor behavior, browser charts, and benchmark JSON; run pytest.
 2. Audio Engine Diagnostics: exact timestamp discrepancy records, p50/p95/p99/p99.9 timing, separate producer/scheduler/SDK instrumentation and bounded peak traces. Preserve strict PCM and timestamp qualification. Re-test 10 s, 60 s, 300 s, then 15/60 min live and buffered.
 3. Endpoint resilience: real SDK disconnect/reconnect, uninterrupted unaffected endpoints, clock/buffer telemetry, CPU stress and CI protocol coverage.
 4. Physical reference: Wi-Fi endpoints, acoustic timing, long-running stability and measured output synchronization.
@@ -33,4 +33,4 @@ Five-minute run: 172,800,000 stereo frames total; 691.2 MB PCM; all 12 reference
 
 ## Open issues
 
-No claim of bit-perfect physical playback. No formal ranking of pipeline performance. Hardware II does not yet include process-specific RAM, disk I/O latency, configurable alert thresholds, or automatic throttling diagnosis. Old hardware history cannot be reconstructed. Optional monitors must fail gracefully. Do not weaken timestamp validation to hide the intermittent failure.
+No claim of bit-perfect physical playback. No formal ranking of pipeline performance. Hardware II finalisation adds cgroup-v2 service CPU/memory, block-device throughput and completed-request latency, browser-local threshold alerts, throttle counter increases, and a low-load RAPL estimate. Protocol Lab shares the dashboard cgroup; a separate per-benchmark process breakdown is not available. Low-load estimate is not verified idle. SMART trend history remains separate from live overview alerts. Tests written; full runtime validation pending. Old hardware history cannot be reconstructed. Optional monitors must fail gracefully. Do not weaken timestamp validation to hide the intermittent failure.
