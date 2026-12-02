@@ -218,6 +218,12 @@ def hardware_metrics(data):
         add("frequency:"+key, value)
     for key, value in data.get("throttle_counts", {}).items():
         add("throttle:"+key, value)
+    for key,row in data.get('services',{}).items():
+        for field in ('memory_bytes','cpu_one_core_pct'):
+            add('service:'+key+':'+field,row.get(field))
+    for key,row in data.get('disk_io',{}).items():
+        for field,value in row.items(): add('diskio:'+key+':'+field,value)
+    for key,value in data.get('throttle_increases',{}).items(): add('throttle_delta:'+key,value)
     return metrics
 
 def record_hardware(db, data, storage):
@@ -276,10 +282,80 @@ def hardware_window(start, end, path=None):
     except (OSError,sqlite3.Error):
         return {"available":False,"metrics":{}}
 
+
+# cgroup v2 service accounting includes child processes, without scanning command lines.
+SERVICE_NAMES = ("opensurround-engine.service", "opensurround-dashboard.service",
+                 "opensurround-energy.service", "opensurround-storage.service")
+
+def service_counters(root=Path("/sys/fs/cgroup")):
+    found = {}
+    paths = list((root/"system.slice").glob("opensurround-*.service"))
+    paths.extend(root.glob("user.slice/user-*.slice/user@*.service/app.slice/opensurround-*.service"))
+    for p in paths:
+        if p.name not in SERVICE_NAMES:
+            continue
+        try:
+            stats = dict(line.split() for line in (p/"cpu.stat").read_text().splitlines())
+            found[str(p.relative_to(root))] = dict(name=p.name, usage_usec=int(stats["usage_usec"]),
+                memory_bytes=int((p/"memory.current").read_text()), identity=p.stat().st_ino)
+        except (OSError,ValueError,KeyError):
+            continue
+    return found
+
+def disk_counters(root=Path("/sys/block")):
+    found = {}
+    for p in root.iterdir():
+        if not re.fullmatch(r"(sd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)",p.name):
+            continue
+        try:
+            a = list(map(int,(p/"stat").read_text().split()))
+            found[p.name] = dict(identity=p.resolve().stat().st_ino, reads=a[0], read_sectors=a[2],
+                read_ms=a[3], writes=a[4], write_sectors=a[6], write_ms=a[7], busy_ms=a[9])
+        except (OSError,ValueError,IndexError):
+            continue
+    return found
+
+def resource_rates(previous,current,elapsed):
+    out = {}
+    for key,b in current.items():
+        a = previous.get(key)
+        if "usage_usec" in b:
+            row = dict(name=b["name"],memory_bytes=b["memory_bytes"],cpu_one_core_pct=None)
+        else:
+            row = dict(read_bytes_s=None,write_bytes_s=None,read_latency_ms=None,write_latency_ms=None,busy_pct=None)
+        if a and a["identity"]==b["identity"] and 0<elapsed<=30:
+            if "usage_usec" in b:
+                delta=b["usage_usec"]-a["usage_usec"]
+                if delta>=0: row["cpu_one_core_pct"]=delta/elapsed/10000
+            else:
+                d={k:b[k]-a[k] for k in ("reads","read_sectors","read_ms","writes","write_sectors","write_ms","busy_ms")}
+                if min(d.values())>=0:
+                    row.update(read_bytes_s=d["read_sectors"]*512/elapsed,write_bytes_s=d["write_sectors"]*512/elapsed,
+                        read_latency_ms=d["read_ms"]/d["reads"] if d["reads"] else None,
+                        write_latency_ms=d["write_ms"]/d["writes"] if d["writes"] else None,
+                        busy_pct=min(100,d["busy_ms"]/elapsed/10))
+        out[key]=row
+    return out
+
+def throttle_increases(previous,current):
+    return {k:v-previous[k] for k,v in current.items() if k in previous and v>previous[k]}
+
+def low_load_baseline(path=None, now=None):
+    """Candidate low-load baseline, not a verified idle or wall-power measurement."""
+    path=path or STATE/"energy.sqlite"
+    now=int(time.time()) if now is None else now
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro",uri=True,timeout=1) as db:
+            n,mean=db.execute("SELECT COUNT(*),AVG(h.package_w) FROM history h JOIN hardware m ON h.ts=m.ts WHERE m.metric='cpu_percent' AND m.value<=10 AND h.ts>=? AND h.package_w IS NOT NULL",(now-86400,)).fetchone()
+        return dict(available=n>=20,samples=n,mean_w=mean if n>=20 else None,scope="Last 24h; CPU <=10%; at least 20 samples; not verified idle")
+    except (OSError,sqlite3.Error):
+        return dict(available=False,samples=0,mean_w=None)
+
 def main():
     db = open_db(STATE / "energy.sqlite")
     previous, ticks, start = counters(), cpu_ticks(), time.monotonic()
     last_history = 0
+    services, disks, throttles = service_counters(), disk_counters(), throttle_counts()
     while True:
         time.sleep(INTERVAL)
         current, new_ticks, now = counters(), cpu_ticks(), time.monotonic()
@@ -288,6 +364,11 @@ def main():
         total = new_ticks[0]-ticks[0]
         data = dict(available=True,timestamp=ts,boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),zones=values,**system(),
                     cpu_percent=max(0,min(100,100*(1-(new_ticks[1]-ticks[1])/total))) if total>0 else None)
+        next_services, next_disks = service_counters(), disk_counters()
+        data['services'] = resource_rates(services,next_services,now-start)
+        data['disk_io'] = resource_rates(disks,next_disks,now-start)
+        data['throttle_increases'] = throttle_increases(throttles,data['throttle_counts'])
+        services,disks,throttles = next_services,next_disks,data['throttle_counts']
         with db:
             for key, value in values.items():
                 db.execute("INSERT INTO totals VALUES (?,?) ON CONFLICT(zone) DO UPDATE SET joules=joules+excluded.joules",
