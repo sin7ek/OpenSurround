@@ -14,7 +14,7 @@ from aiosendspin.server.server import SendspinServer
 from .config import Config, EndpointConfig
 from .engine import Engine
 from .server import create_server
-from .protocol_source import protocol_pcm, expected_hashes, validate_duration
+from .protocol_source import protocol_pcm, expected_hashes, validate_duration, prerender_allowed, available_memory
 
 def record_audio(row,digest,ts,payload,fmt):
     """Record an SDK callback atomically enough to expose every validation error."""
@@ -39,12 +39,14 @@ def record_audio(row,digest,ts,payload,fmt):
         row["callback_error"]=repr(exc)
         row["format_errors"]+=1
 
-async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, pattern="tone", progress=None):
+async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, pattern="tone", progress=None, prerender_budget_mib=256):
     if type(endpoints) is not int or not 1<=endpoints<=4:
         raise ValueError("Use 1–4 virtual stereo endpoints")
     if render_mode not in ("prerender","buffered","live"):
         raise ValueError("Invalid render mode")
-    validate_duration(seconds,render_mode)
+    validate_duration(seconds,render_mode,prerender_budget_mib)
+    if render_mode=='prerender' and not prerender_allowed(seconds,prerender_budget_mib,available_memory()):
+        raise ValueError('Insufficient available memory for prerender and safety reserve')
     if pattern not in ("tone","multichannel") or (pattern=="tone" and seconds!=1.5):
         raise ValueError("Tone is the original 1.5 second test; use multichannel for longer runs")
     expected = await asyncio.to_thread(expected_hashes,seconds,endpoints) if pattern=="multichannel" else None
@@ -97,7 +99,7 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
                 await engine.start(cycles=1,channel=0,render_mode=render_mode,pacing="anchored")
             else:
                 await engine.reconcile()
-                engine.task=asyncio.create_task(engine.play(1,None,render_mode=render_mode,pacing="anchored",source=protocol_pcm(seconds)))
+                engine.task=asyncio.create_task(engine.play(1,None,render_mode=render_mode,pacing="anchored",source=protocol_pcm(seconds),prerender_budget_mib=prerender_budget_mib))
             async with asyncio.timeout(seconds+120):
                 while not engine.task.done():
                     if progress:
