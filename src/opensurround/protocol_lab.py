@@ -2,6 +2,8 @@
 import asyncio
 import socket
 import tempfile
+import time
+import hashlib
 from aiohttp import web
 from aiosendspin.client import SendspinClient
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
@@ -18,6 +20,7 @@ async def run_loopback(endpoints=4, render_mode="prerender"):
         raise ValueError("Use 1–4 virtual stereo endpoints")
     if render_mode not in ("prerender","buffered","live"):
         raise ValueError("Invalid render mode")
+    started = time.monotonic()
     identities = [Identity.generate() for _ in range(endpoints)]
     config = Config("OpenSurround isolated lab","127.0.0.1",0,20,1000,False,False,
                     tuple(EndpointConfig(f"virtual-{i}",f"virtual-{i}",(i*2,i*2+1),match_client_id=identity.peer_id)
@@ -35,6 +38,7 @@ async def run_loopback(endpoints=4, render_mode="prerender"):
         port = sock.getsockname()[1]
         try:
             await web.SockSite(runner,sock).start()
+            digests = [hashlib.sha256() for _ in identities]
             for i,identity in enumerate(identities):
                 psk=generate_psk()
                 await server.pairing_store.store_record(ServerPairingRecord(psk_id=psk_id_for(psk),psk=psk,client_id=identity.peer_id,pair_methods=[]))
@@ -42,10 +46,15 @@ async def run_loopback(endpoints=4, render_mode="prerender"):
                 await store.store_record(ClientPairingRecord(psk_id=psk_id_for(psk),psk=psk,server_id=server.id))
                 client=SendspinClient(identity=identity,client_name=f"virtual-{i}",roles=[Roles.PLAYER],pairing_store=store,
                     player_support=ClientHelloPlayerSupport(supported_formats=[SupportedAudioFormat(codec=AudioCodec.PCM,channels=2,sample_rate=48000,bit_depth=16)],buffer_capacity=1_000_000))
-                row={"endpoint":i+1,"chunks":0,"bytes":0,"timestamp_errors":0,"nonzero_chunks":0,"last_end":None}
+                row={"endpoint":i+1,"chunks":0,"bytes":0,"timestamp_errors":0,"nonzero_chunks":0,"last_end":None,"frames":0,"format_errors":0}
                 rows.append(row)
-                def receive(ts,payload,fmt,send_ahead,row=row):
-                    frames=len(payload)//(fmt.channels*(fmt.bit_depth//8))
+                def receive(ts,payload,fmt,send_ahead,row=row,digest=digests[i]):
+                    if (fmt.channels,fmt.bit_depth,fmt.sample_rate)!=(2,16,48000) or len(payload)%4:
+                        row["format_errors"]+=1
+                        return
+                    frames=len(payload)//4
+                    row["frames"]+=frames
+                    digest.update(payload)
                     if row["last_end"] is not None and abs(ts-row["last_end"])>2000:
                         row["timestamp_errors"]+=1
                     row["last_end"]=ts+round(frames*1e6/fmt.sample_rate)
@@ -61,8 +70,13 @@ async def run_loopback(endpoints=4, render_mode="prerender"):
             await engine.start(cycles=1,channel=0,render_mode=render_mode,pacing="anchored")
             await asyncio.wait_for(engine.task,20)
             # Only endpoint 1 should receive the channel-0 tone; others receive silence.
-            qualified=engine.result.get("state")=="completed" and all(r["chunks"]>0 and not r["timestamp_errors"] for r in rows) and rows[0]["nonzero_chunks"]>0 and all(not r["nonzero_chunks"] for r in rows[1:])
+            for row,digest in zip(rows,digests):
+                row["sha256"]=digest.hexdigest()
+            expected_frames=72000
+            qualified=engine.result.get("state")=="completed" and all(r["frames"]==expected_frames and not r["timestamp_errors"] and not r["format_errors"] for r in rows) and rows[0]["nonzero_chunks"]>0 and all(not r["nonzero_chunks"] for r in rows[1:])
+            timing={k:v for k,v in (engine.timing or {}).items() if k not in ("chunks","cpu_samples")}
             return {"qualified":qualified,"engine":engine.result,"endpoints":rows,"render_mode":render_mode,
+                    "elapsed_s":time.monotonic()-started,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
                     "scope":"authenticated SDK over localhost; no Wi-Fi, sound output or hardware clock validation"}
         finally:
             await engine.stop()
