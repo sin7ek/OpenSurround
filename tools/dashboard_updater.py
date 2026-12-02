@@ -13,6 +13,23 @@ from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler, Requ
 import base64
 
 BRANCH = "feature/reference-platform-512"
+CHANNELS = {"development": BRANCH, "main": "main"}
+
+def selected_channel(root):
+    value = git(root,"config","--local","--get","ows.updateChannel") if subprocess.run(["git","config","--local","--get","ows.updateChannel"],cwd=root,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0 else "development"
+    if value not in CHANNELS:
+        raise ValueError("Invalid stored update channel")
+    return value
+
+def set_channel(root,channel):
+    if channel not in CHANNELS:
+        raise ValueError("Unknown update channel")
+    if active():
+        raise RuntimeError("Updater already running")
+    clean(root)
+    git(root,"config","--local","ows.updateChannel",channel)
+    save({"state":"idle","channel":channel})
+    return {"accepted":True,"channel":channel}
 REMOTE = "https://github.com/sin7ek/OpenSurround.git"
 SERVICES = ("opensurround-engine.service","opensurround-dashboard.service")
 STATE = Path.home()/".local/state/opensurround/updater"
@@ -63,12 +80,17 @@ def active():
 
 def check(root):
     old=clean(root)
-    git(root,"-c","core.hooksPath=/dev/null","fetch","--no-tags",REMOTE,"refs/heads/"+BRANCH,timeout=60)
+    channel=selected_channel(root)
+    git(root,"-c","core.hooksPath=/dev/null","fetch","--no-tags",REMOTE,"refs/heads/"+CHANNELS[channel],timeout=60)
     target=git(root,"rev-parse","FETCH_HEAD")
-    git(root,"merge-base","--is-ancestor",old,target)
+    ancestry=subprocess.run(["git","merge-base","--is-ancestor",old,target],cwd=root).returncode
+    if ancestry==1:
+        return {"state":"blocked","channel":channel,"current":old,"target":target,"manual_required":True,"error":"Selected channel does not contain installed commit. Wait for integration; no automatic downgrade or history rewrite."}
+    if ancestry!=0:
+        raise RuntimeError("Cannot verify update ancestry")
     changed=git(root,"diff","--name-only",old,target).splitlines()
     blocked=any(p in ("pyproject.toml","uv.lock","poetry.lock") or p.startswith(("requirements","tools/install_")) for p in changed)
-    return {"state":"available" if old!=target else "current","current":old,"target":target,
+    return {"state":"available" if old!=target else "current","channel":channel,"current":old,"target":target,
             "manual_required":blocked,"changes":git(root,"log","--format=%h %s",old+".."+target,"-n","20")}
 
 def start(root,action,target,host,port,password_file,socket):
@@ -125,7 +147,7 @@ def apply(root,target,host,port,password_file,socket):
             if result.returncode:raise RuntimeError("Candidate tests failed: "+result.stdout[-6000:])
             command(work,str(root/".venv/bin/python"),"-m","compileall","-q","src","tools",timeout=60)
         finally:git(root,"worktree","remove","--force",str(work))
-    if clean(root)!=old:raise RuntimeError("Checkout changed during testing")
+    if clean(root)!=old or selected_channel(root)!=info["channel"]:raise RuntimeError("Checkout or update channel changed during testing")
     if engine_request(socket).get("active"):raise RuntimeError("Audio started during update tests")
     # Reject any candidate path which would overwrite an untracked or ignored local file.
     for path in git(root,"diff","--name-only","--diff-filter=A",old,target).splitlines():
