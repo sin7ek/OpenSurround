@@ -11,7 +11,8 @@ from aiosendspin.models.types import AudioCodec, Roles
 from aiosendspin.noise.keys import Identity, generate_psk, psk_id_for
 from aiosendspin.noise.trust_store import ClientPairingRecord, InMemoryClientPairingStore, ServerPairingRecord
 from aiosendspin.server.server import SendspinServer
-from .config import Config, EndpointConfig
+from .config import Config, EndpointConfig, PipelineTuning
+from dataclasses import asdict
 from .engine import Engine
 from .server import create_server
 from .protocol_source import protocol_pcm, expected_hashes, validate_duration, prerender_allowed, available_memory
@@ -61,7 +62,8 @@ def record_audio(row,digest,ts,payload,fmt):
         row["callback_error"]=repr(exc)
         row["format_errors"]+=1
 
-async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, pattern="tone", progress=None, prerender_budget_mib=256):
+async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, pattern="tone", progress=None, prerender_budget_mib=256, tuning=None):
+    tuning=tuning or PipelineTuning()
     if type(endpoints) is not int or not 1<=endpoints<=4:
         raise ValueError("Use 1–4 virtual stereo endpoints")
     if render_mode not in ("prerender","buffered","live"):
@@ -74,7 +76,7 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
     expected = await asyncio.to_thread(expected_hashes,seconds,endpoints) if pattern=="multichannel" else None
     started = time.monotonic()
     identities = [Identity.generate() for _ in range(endpoints)]
-    config = Config("OpenSurround isolated lab","127.0.0.1",0,20,1000,False,False,
+    config = Config("OpenSurround isolated lab","127.0.0.1",0,20,tuning.send_ahead_ms,False,False,
                     tuple(EndpointConfig(f"virtual-{i}",f"virtual-{i}",(i*2,i*2+1),match_client_id=identity.peer_id)
                           for i,identity in enumerate(identities)),True)
     with tempfile.TemporaryDirectory(prefix="ows-loopback-") as directory:
@@ -118,10 +120,11 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
             for row,client in zip(rows,clients):
                 row["ready_before_playback"]=client.is_time_synchronized()
             if pattern=="tone":
-                await engine.start(cycles=1,channel=0,render_mode=render_mode,pacing="anchored")
+                await engine.reconcile()
+                engine.task=asyncio.create_task(engine.play(1,0,render_mode=render_mode,pacing="anchored",tuning=tuning))
             else:
                 await engine.reconcile()
-                engine.task=asyncio.create_task(engine.play(1,None,render_mode=render_mode,pacing="anchored",source=protocol_pcm(seconds),prerender_budget_mib=prerender_budget_mib))
+                engine.task=asyncio.create_task(engine.play(1,None,render_mode=render_mode,pacing="anchored",source=protocol_pcm(seconds),prerender_budget_mib=prerender_budget_mib,tuning=tuning))
             async with asyncio.timeout(seconds+120):
                 while not engine.task.done():
                     if progress:
@@ -139,7 +142,7 @@ async def run_loopback(endpoints=4, render_mode="prerender", seconds=1.5, patter
             qualified=engine.result.get("state")=="completed" and all(r["frames"]==expected_frames and r["bytes"]==expected_frames*4 and r["chunks"]==r["callbacks"] and r["stream_starts"]==1 and not r["timestamp_errors"] and not r["format_errors"] and not r["callback_error"] for r in rows) and (all(r["pcm_match"] for r in rows) if expected is not None else rows[0]["nonzero_chunks"]>0 and all(not r["nonzero_chunks"] for r in rows[1:]))
             timing={k:v for k,v in (engine.timing or {}).items() if k not in ("chunks","cpu_samples","cpu")}
             return {"qualified":qualified,"timestamp_tolerance_us":TIMESTAMP_TOLERANCE_US,"engine":engine.result,"endpoints":rows,"render_mode":render_mode,
-                    "elapsed_s":time.monotonic()-started,"source_seconds":seconds,"pattern":pattern,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
+                    "elapsed_s":time.monotonic()-started,"source_seconds":seconds,"pattern":pattern,"pipeline_tuning":asdict(tuning),"effective_prefill_ms":((tuning.producer_prefill_ms+19)//20)*20 if render_mode=="buffered" else None,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
                     "scope":"authenticated SDK over localhost; no Wi-Fi, sound output or hardware clock validation"}
         finally:
             await engine.stop()
