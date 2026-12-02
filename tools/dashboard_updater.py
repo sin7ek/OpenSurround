@@ -52,6 +52,9 @@ def status():
     except (OSError,ValueError):return {"state":"idle"}
 
 def active():
+    unit = subprocess.run(["systemctl","--user","is-active","opensurround-update.service"],capture_output=True,text=True,timeout=3)
+    if unit.stdout.strip() in ("active","activating","reloading","deactivating"):
+        return True
     STATE.mkdir(parents=True,exist_ok=True,mode=0o700)
     with (STATE/"lock").open("a") as f:
         try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -123,10 +126,15 @@ def apply(root,target,host,port,password_file,socket):
             command(work,str(root/".venv/bin/python"),"-m","compileall","-q","src","tools",timeout=60)
         finally:git(root,"worktree","remove","--force",str(work))
     if clean(root)!=old:raise RuntimeError("Checkout changed during testing")
+    if engine_request(socket).get("active"):raise RuntimeError("Audio started during update tests")
+    # Reject any candidate path which would overwrite an untracked or ignored local file.
+    for path in git(root,"diff","--name-only","--diff-filter=A",old,target).splitlines():
+        if (root/path).exists() or (root/path).is_symlink():
+            raise RuntimeError("Candidate would overwrite local file: "+path)
     save({**info,"state":"installing"})
     changed=False
     try:
-        git(root,"-c","core.hooksPath=/dev/null","merge","--ff-only",target)
+        git(root,"-c","core.hooksPath=/dev/null","merge","--ff-only","--no-overwrite-ignore",target)
         changed=True
         command(root,"systemctl","--user","restart",*SERVICES,timeout=60)
         health(root,host,port,password_file,socket)
