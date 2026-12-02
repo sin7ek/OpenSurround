@@ -7,6 +7,8 @@ import os
 import re
 import subprocess
 import shutil
+import hashlib
+import math
 
 STATE = Path("/var/lib/opensurround-energy")
 LIVE = Path("/run/opensurround-energy/live.json")
@@ -46,7 +48,8 @@ def thermal_sensors(root=Path("/sys/class/hwmon")):
                 value = int(t.read_text()) / 1000
                 label_path = p / t.name.replace("_input", "_label")
                 label = label_path.read_text().strip() if label_path.exists() else t.name.split("_")[0]
-                rows.append(dict(driver=driver, label=label, temperature_c=value))
+                rows.append(dict(driver=driver, label=label, temperature_c=value,
+                                 sensor_id=driver+":"+str(p.resolve().parent)+":"+t.name))
             except (OSError, ValueError):
                 continue
     return rows
@@ -83,11 +86,31 @@ def storage_health(root=Path("/sys/block")):
             result = subprocess.run(["/usr/sbin/smartctl", "-a", "-j", device], capture_output=True, text=True, timeout=4)
             data = json.loads(result.stdout)
             row = parse_smart(data)
-            row.update(device=device, available=row["passed"] is not None, timestamp=int(time.time()))
+            identity = data.get("serial_number") or data.get("wwn")
+            row.update(device=device, available=row["passed"] is not None, timestamp=int(time.time()),
+                       disk_id=hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24] if identity else None)
         except (OSError, ValueError, subprocess.SubprocessError):
             row = dict(device=device, available=False, timestamp=int(time.time()))
         rows.append(row)
     return rows
+
+def cpu_frequencies(root=Path("/sys/devices/system/cpu")):
+    values = {}
+    for p in root.glob("cpu[0-9]*/cpufreq/scaling_cur_freq"):
+        try:
+            values[p.parts[-3]] = int(p.read_text()) / 1000
+        except (OSError, ValueError):
+            continue
+    return values
+
+def throttle_counts(root=Path("/sys/devices/system/cpu")):
+    values = {}
+    for p in root.glob("cpu[0-9]*/thermal_throttle/*_throttle_count"):
+        try:
+            values[p.parts[-3]+":"+p.name] = int(p.read_text())
+        except (OSError, ValueError):
+            continue
+    return values
 
 def system():
     mem = {}
@@ -100,6 +123,7 @@ def system():
     return dict(memory_total=mem["MemTotal"], memory_used=mem["MemTotal"]-mem["MemAvailable"],
                 temperature_c=cpu_temperature(sensors), thermal_sensors=sensors,
                 disk_total=disk.total, disk_free=disk.free,
+                cpu_frequency_mhz=cpu_frequencies(), throttle_counts=throttle_counts(),
                 uptime_s=float(Path("/proc/uptime").read_text().split()[0]))
 
 def open_db(path):
@@ -107,6 +131,10 @@ def open_db(path):
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("CREATE TABLE IF NOT EXISTS totals (zone TEXT PRIMARY KEY, joules REAL NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS history (ts INTEGER PRIMARY KEY, package_w REAL, core_w REAL)")
+    db.execute("CREATE TABLE IF NOT EXISTS hardware (ts INTEGER NOT NULL, metric TEXT NOT NULL, value REAL NOT NULL, PRIMARY KEY(ts,metric))")
+    db.execute("CREATE INDEX IF NOT EXISTS hardware_metric_ts ON hardware(metric,ts)")
+    db.execute("CREATE TABLE IF NOT EXISTS storage_samples (ts INTEGER NOT NULL, disk_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(ts,disk_id))")
+    db.execute("CREATE INDEX IF NOT EXISTS storage_disk_ts ON storage_samples(disk_id,ts)")
     return db
 
 def sample(previous, current, elapsed):
@@ -171,6 +199,83 @@ def test_energy(before, after):
     return {"available":bool(zones),"sample_start":before["timestamp"],"sample_end":after["timestamp"],
             "elapsed_s":elapsed,"zones":zones,"scope":"whole processor, approximate sampled window; not isolated audio energy"}
 
+
+ERROR_COUNTERS = frozenset(("Reported_Uncorrect", "Unexpect_Power_Loss_Ct", "Retired_Block_Count",
+    "Reallocated_Event_Count", "Reallocated_Sector_Ct", "Current_Pending_Sector",
+    "Offline_Uncorrectable", "media_errors", "unsafe_shutdowns"))
+RETENTION_SECONDS = 30 * 86400
+
+def hardware_metrics(data):
+    metrics = {}
+    def add(key, value):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            metrics[key] = value
+    for key in ("cpu_percent", "temperature_c", "memory_used", "memory_total", "disk_free"):
+        add(key, data.get(key))
+    for row in data.get("thermal_sensors", []):
+        add("thermal:"+row.get("sensor_id", row["driver"]+":"+row["label"]), row["temperature_c"])
+    for key, value in data.get("cpu_frequency_mhz", {}).items():
+        add("frequency:"+key, value)
+    for key, value in data.get("throttle_counts", {}).items():
+        add("throttle:"+key, value)
+    return metrics
+
+def record_hardware(db, data, storage):
+    ts = data["timestamp"]
+    db.executemany("INSERT OR REPLACE INTO hardware VALUES (?,?,?)",
+                   ((ts,k,v) for k,v in hardware_metrics(data).items()))
+    if storage.get("available"):
+        for disk in storage.get("devices", []):
+            if disk.get("available") and disk.get("disk_id"):
+                db.execute("INSERT OR IGNORE INTO storage_samples VALUES (?,?,?)",
+                           (disk["timestamp"],disk["disk_id"],json.dumps(disk)))
+    db.execute("DELETE FROM hardware WHERE ts < ?", (ts-RETENTION_SECONDS,))
+    db.execute("DELETE FROM storage_samples WHERE ts < ?", (ts-RETENTION_SECONDS,))
+
+def smart_changes(previous, current):
+    if not previous or not current or not current.get("disk_id") or previous.get("disk_id") != current["disk_id"]:
+        return []
+    warnings = []
+    for key in sorted(ERROR_COUNTERS):
+        a,b = previous.get("counters",{}).get(key),current.get("counters",{}).get(key)
+        if isinstance(a,int) and isinstance(b,int) and b > a:
+            warnings.append(dict(metric=key, previous=a, current=b, increase=b-a))
+    return warnings
+
+def read_hardware_history(hours, path=None, now=None):
+    if hours not in (1,24,168,720):
+        raise ValueError("Invalid history window")
+    step = {1:15,24:300,168:1800,720:7200}[hours]
+    path = path or STATE/"energy.sqlite"
+    now = int(time.time()) if now is None else now
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro",uri=True,timeout=1) as db:
+            rows = db.execute("SELECT ts / ? * ?, metric, AVG(value), MIN(value), MAX(value), COUNT(*) FROM hardware WHERE ts >= ? GROUP BY ts / ?, metric ORDER BY 1,2",
+                              (step,step,now-hours*3600,step)).fetchall()
+            disks = db.execute("SELECT ts,disk_id,payload FROM storage_samples WHERE ts >= ? ORDER BY ts",(now-hours*3600,)).fetchall()
+        storage = {}
+        for ts,identity,payload in disks:
+            row = json.loads(payload)
+            entry = storage.setdefault(identity, {"samples":[],"warnings":[]})
+            previous = entry["samples"][-1] if entry["samples"] else None
+            entry["warnings"].extend(dict(timestamp=ts,**w) for w in smart_changes(previous,row))
+            entry["samples"].append(row)
+        return {"available":True,"step":step,"rows":rows,"storage":storage}
+    except (OSError,sqlite3.Error,ValueError):
+        return {"available":False,"rows":[],"storage":{}}
+
+def hardware_window(start, end, path=None):
+    """Aggregated sampled host telemetry, not measurements of the audio thread."""
+    path = path or STATE/"energy.sqlite"
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro",uri=True,timeout=1) as db:
+            rows = db.execute("SELECT metric, MIN(value),AVG(value),MAX(value),COUNT(*) FROM hardware WHERE ts >= ? AND ts <= ? GROUP BY metric",(start,end)).fetchall()
+        return {"available":bool(rows),"sample_start":start,"sample_end":end,
+                "metrics":{k:dict(minimum=a,mean=b,maximum=c,samples=n) for k,a,b,c,n in rows},
+                "scope":"15-second host samples; not realtime peaks or proof of throttling"}
+    except (OSError,sqlite3.Error):
+        return {"available":False,"metrics":{}}
+
 def main():
     db = open_db(STATE / "energy.sqlite")
     previous, ticks, start = counters(), cpu_ticks(), time.monotonic()
@@ -180,6 +285,9 @@ def main():
         current, new_ticks, now = counters(), cpu_ticks(), time.monotonic()
         values = sample(previous, current, now-start)
         ts = int(time.time())
+        total = new_ticks[0]-ticks[0]
+        data = dict(available=True,timestamp=ts,boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),zones=values,**system(),
+                    cpu_percent=max(0,min(100,100*(1-(new_ticks[1]-ticks[1])/total))) if total>0 else None)
         with db:
             for key, value in values.items():
                 db.execute("INSERT INTO totals VALUES (?,?) ON CONFLICT(zone) DO UPDATE SET joules=joules+excluded.joules",
@@ -192,10 +300,8 @@ def main():
                 core = [v["watts"] for v in values.values() if v["name"]=="core"]
                 db.execute("INSERT OR REPLACE INTO history VALUES (?,?,?)",(ts,sum(package) if package else None,sum(core) if core else None))
                 db.execute("DELETE FROM history WHERE ts < ?", (ts-8*86400,))
+                record_hardware(db,data,read_storage())
                 last_history=ts
-        total = new_ticks[0]-ticks[0]
-        data = dict(available=True,timestamp=ts,boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),zones=values,**system(),
-                    cpu_percent=max(0,min(100,100*(1-(new_ticks[1]-ticks[1])/total))) if total>0 else None)
         tmp = LIVE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         os.chmod(tmp,0o644)
