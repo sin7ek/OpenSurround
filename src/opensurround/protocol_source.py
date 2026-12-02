@@ -5,13 +5,30 @@ import numpy as np
 RATE=48000
 CHUNK=960
 DURATIONS=(1.5,10,60,300,900,3600)
-PRERENDER_MAX_SECONDS=300  # 230.4 MB, within existing 256 MiB limit
+PRERENDER_MAX_SECONDS=300  # Default conservative budget
+PRERENDER_BUDGETS_MIB=(256,768,1024,3072)
 
-def validate_duration(seconds, mode):
+def prerender_allowed(seconds,budget_mib=256,available_bytes=None):
+    if budget_mib not in PRERENDER_BUDGETS_MIB:
+        return False
+    needed=int(seconds*RATE)*16
+    return needed<=budget_mib*1024**2 and (available_bytes is None or needed*1.25+512*1024**2<=available_bytes)
+
+def available_memory():
+    try:
+        with open("/proc/meminfo") as f:
+            return next(int(line.split()[1])*1024 for line in f if line.startswith("MemAvailable:"))
+    except (OSError,ValueError,StopIteration):
+        return 0
+
+
+def validate_duration(seconds, mode, budget_mib=256):
     if type(seconds) not in (int,float) or seconds not in DURATIONS:
         raise ValueError("Unsupported protocol test duration")
-    if mode in ("prerender","all") and seconds>PRERENDER_MAX_SECONDS:
-        raise ValueError("Prerender comparison limited to 5 minutes by memory budget")
+    if type(budget_mib) is not int or budget_mib not in PRERENDER_BUDGETS_MIB:
+        raise ValueError("Invalid prerender memory budget")
+    if mode == "prerender" and not prerender_allowed(seconds,budget_mib):
+        raise ValueError("Prerender exceeds selected PCM memory budget")
 
 def channel_samples(start, frames, channel):
     # Distinct channel values, varying continuously with frame index.
