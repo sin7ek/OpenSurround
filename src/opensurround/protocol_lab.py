@@ -15,6 +15,29 @@ from .config import Config, EndpointConfig
 from .engine import Engine
 from .server import create_server
 
+def record_audio(row,digest,ts,payload,fmt):
+    """Record an SDK callback atomically enough to expose every validation error."""
+    row["callbacks"]+=1
+    try:
+        pcm=fmt.pcm_format
+        if fmt.codec!=AudioCodec.PCM or (pcm.channels,pcm.bit_depth,pcm.sample_rate)!=(2,16,48000) or not payload or len(payload)%4:
+            row["format_errors"]+=1
+            return
+        frames=len(payload)//4
+        end=ts+round(frames*1e6/pcm.sample_rate)
+        discontinuity=row["last_end"] is not None and abs(ts-row["last_end"])>2000
+        nonzero=bool(any(payload))
+        digest.update(payload)
+        row["frames"]+=frames
+        row["timestamp_errors"]+=int(discontinuity)
+        row["last_end"]=end
+        row["chunks"]+=1
+        row["bytes"]+=len(payload)
+        row["nonzero_chunks"]+=int(nonzero)
+    except Exception as exc:
+        row["callback_error"]=repr(exc)
+        row["format_errors"]+=1
+
 async def run_loopback(endpoints=4, render_mode="prerender"):
     if type(endpoints) is not int or not 1<=endpoints<=4:
         raise ValueError("Use 1–4 virtual stereo endpoints")
@@ -49,26 +72,7 @@ async def run_loopback(endpoints=4, render_mode="prerender"):
                 row={"endpoint":i+1,"chunks":0,"bytes":0,"timestamp_errors":0,"nonzero_chunks":0,"last_end":None,"frames":0,"format_errors":0,"callbacks":0,"stream_starts":0,"callback_error":None}
                 rows.append(row)
                 def receive(ts,payload,fmt,send_ahead,row=row,digest=digests[i]):
-                    row["callbacks"]+=1
-                    try:
-                        pcm=fmt.pcm_format
-                        valid=fmt.codec==AudioCodec.PCM and (pcm.channels,pcm.bit_depth,pcm.sample_rate)==(2,16,48000) and len(payload)%4==0
-                    except Exception as exc:
-                        row["callback_error"]=repr(exc)
-                        row["format_errors"]+=1
-                        return
-                    if not valid:
-                        row["format_errors"]+=1
-                        return
-                    frames=len(payload)//4
-                    row["frames"]+=frames
-                    digest.update(payload)
-                    if row["last_end"] is not None and abs(ts-row["last_end"])>2000:
-                        row["timestamp_errors"]+=1
-                    row["last_end"]=ts+round(frames*1e6/fmt.sample_rate)
-                    row["chunks"]+=1
-                    row["bytes"]+=len(payload)
-                    row["nonzero_chunks"]+=bool(any(payload))
+                    record_audio(row,digest,ts,payload,fmt)
                 client.add_audio_chunk_listener(receive)
                 def stream_start(*args,row=row):
                     row["stream_starts"]+=1
@@ -90,7 +94,7 @@ async def run_loopback(endpoints=4, render_mode="prerender"):
             for row,digest in zip(rows,digests):
                 row["sha256"]=digest.hexdigest()
             expected_frames=72000
-            qualified=engine.result.get("state")=="completed" and all(r["frames"]==expected_frames and not r["timestamp_errors"] and not r["format_errors"] for r in rows) and rows[0]["nonzero_chunks"]>0 and all(not r["nonzero_chunks"] for r in rows[1:])
+            qualified=engine.result.get("state")=="completed" and all(r["frames"]==expected_frames and r["bytes"]==expected_frames*4 and r["chunks"]==r["callbacks"] and r["stream_starts"]==1 and not r["timestamp_errors"] and not r["format_errors"] and not r["callback_error"] for r in rows) and rows[0]["nonzero_chunks"]>0 and all(not r["nonzero_chunks"] for r in rows[1:])
             timing={k:v for k,v in (engine.timing or {}).items() if k not in ("chunks","cpu_samples")}
             return {"qualified":qualified,"engine":engine.result,"endpoints":rows,"render_mode":render_mode,
                     "elapsed_s":time.monotonic()-started,"expected_frames_per_endpoint":expected_frames,"server_timing":timing,
