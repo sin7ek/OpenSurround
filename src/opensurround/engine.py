@@ -19,6 +19,7 @@ from aiosendspin.server import AudioFormat
 from .config import load_config
 from .sync_signal import sync_pcm, level_pcm, fit_pcm, stereo_fit_pcm, stereo_schedule, CHANNELS, PEAK_LEVELS, MAX_CYCLES
 from .realtime import PCMBuffer, FixedScheduler, TimestampGuard
+from .master_timeline import MasterTimeline
 from .timing_monitor import TimingMonitor, render_pcm, cpu_snapshot, cpu_delta
 from .routing import gain_int16, split_int16_interleaved
 from .server import create_server, _approve_encrypted_client, _make_feeder
@@ -219,11 +220,12 @@ class Engine:
                 await asyncio.gather(self.task, return_exceptions=True)
             return self.status()
 
-    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy", source=None, prerender_budget_mib=256, tuning=None):
+    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy", source=None, prerender_budget_mib=256, tuning=None, master_timeline=False):
         group = self.group
         stream = None
         producer=None
         guard=None
+        timeline=None
         scheduler=None
         monitor = TimingMonitor(self.config.chunk_ms,render_mode,pacing)
         try:
@@ -268,6 +270,9 @@ class Engine:
             if not group.clients:
                 raise RuntimeError("Playback group ended during preparation")
             stream = group.start_stream(channel_resolver=lambda cid: self.channels[cid])
+            if master_timeline:
+                timeline=MasterTimeline(self.server.clock,rate,self.config.buffer_lead_ms)
+                guard=TimestampGuard(self.config.chunk_ms)
             monitor.begin(loop.time())
             nominal_origin=None
             iterator=iter(generator) if producer is None else None
@@ -321,7 +326,13 @@ class Engine:
                 prepared=loop.time()
                 monitor.stage('feeder_and_sdk_prepare_ms',prepared-prepare_start,count)
                 begin=loop.time()
-                timestamp=await stream.commit_audio()
+                if timeline is not None:
+                    expected=timeline.timestamp()
+                    timeline.check(expected,'before')
+                    timestamp=await stream.commit_audio(play_start_us=expected)
+                    timeline.accept(expected,timestamp,chunk_frames)
+                else:
+                    timestamp=await stream.commit_audio()
                 end=loop.time()
                 monitor.stage('sdk_commit_ms',end-begin,count)
                 if count==preroll:
@@ -330,6 +341,9 @@ class Engine:
                 monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((acquired-generate_start)*1000,3))
                 if guard is not None:guard.observe(timestamp,chunk=count,preroll_chunks=preroll,commit_ms=round((end-begin)*1000,3))
                 count += 1
+                if timeline is not None:
+                    await measured_sleep(timeline.delay(),count-1)
+                    continue
                 if count <= preroll:
                     continue
                 if scheduler is not None:
@@ -353,8 +367,13 @@ class Engine:
                 if chunk is not None:
                     stream.prepare_audio(chunk, fmts[ep.name],
                                          channel_id=self.channels[ep.match_client_id])
-            await stream.commit_audio()
-            await asyncio.sleep(self.config.buffer_lead_ms/1000 + 1)
+            if timeline is not None:
+                if stream.has_pending_audio():
+                    raise RuntimeError('Unexpected partial PCM tail in master timeline lab')
+                await asyncio.sleep(max(0,(timeline.timestamp()-self.server.clock.now_us())/1_000_000)+1)
+            else:
+                await stream.commit_audio()
+                await asyncio.sleep(self.config.buffer_lead_ms/1000 + 1)
             self.result = {"state": "completed", "finished": time.time()}
         except asyncio.CancelledError:
             self.result = {"state": "stopped", "finished": time.time()}
@@ -366,10 +385,13 @@ class Engine:
             if producer is not None:
                 await producer.close()
             self.timing = monitor.report()
+            if timeline is not None:
+                self.timing["master_timeline"]=timeline.report()
+                self.timing["timestamp_guard"]=guard.report()
             if producer is not None:
                 self.timing["buffer"]=producer.report()
                 self.timing["timestamp_guard"]=guard.report() if guard else None
-                self.timing["scheduler"]={"catchups":scheduler.catchups,"max_burst":scheduler.max_burst} if scheduler else None
+                self.timing["scheduler"]={"catchups":scheduler.catchups,"max_burst":scheduler.max_burst} if scheduler and timeline is None else None
             if stream is not None:
                 await group.stop()
 
