@@ -24,9 +24,12 @@ class ProtocolConfig:
     producer_prefill_ms: int = 250
     send_ahead_ms: int = 1000
     catchup_burst: int = 4
+    injected_delay_ms: int = 0
+    injected_delay_chunk: int = 3
+    repetitions: int = 1
 
     def tuning(self):
-        return PipelineTuning(self.producer_buffer_ms,self.producer_prefill_ms,self.send_ahead_ms,self.catchup_burst)
+        return PipelineTuning(self.producer_buffer_ms,self.producer_prefill_ms,self.send_ahead_ms,self.catchup_burst,self.injected_delay_ms,self.injected_delay_chunk)
 
     def __post_init__(self):
         if type(self.endpoints) is not int or not 1<=self.endpoints<=4:
@@ -34,6 +37,10 @@ class ProtocolConfig:
         if self.render_mode not in ("live","prerender","buffered","all") or type(self.record_energy) is not bool:
             raise ValueError("Invalid protocol benchmark settings")
         self.tuning()
+        if type(self.repetitions) is not int or not 1<=self.repetitions<=5 or self.seconds*self.repetitions>3600:
+            raise ValueError('Use 1–5 repetitions, at most 60 source minutes per pipeline')
+        if self.injected_delay_ms and self.injected_delay_chunk>=round(self.seconds*50):
+            raise ValueError('Injected delay chunk outside source')
         from opensurround.protocol_source import validate_duration
         validate_duration(self.seconds,self.render_mode,self.prerender_budget_mib)
         if self.pattern not in ("tone","multichannel") or (self.pattern=="tone" and self.seconds!=1.5):
@@ -50,6 +57,7 @@ async def protocol_suite(config, progress, cancelled):
     tuning=config.tuning()
     options={"tuning":tuning} if tuning!=PipelineTuning() else {}
     if config.prerender_budget_mib!=256: options["prerender_budget_mib"]=config.prerender_budget_mib
+    modes = modes * config.repetitions
     runs = []
     for i,mode in enumerate(modes):
         if cancelled(): break
@@ -77,6 +85,7 @@ async def protocol_suite(config, progress, cancelled):
                 task.cancel()
                 await asyncio.gather(task,return_exceptions=True)
         row["system_energy"]=test_energy(before,read_live()) if config.record_energy else {"available":False,"reason":"Disabled"}
+        row["repetition"]=i//(len(modes)//config.repetitions)+1
         row["started"]=started
         row["finished"]=time.time()
         row["hardware_telemetry"]=await asyncio.to_thread(hardware_window,started,row["finished"])
@@ -153,7 +162,7 @@ class StressController:
             return rows
         for path in sorted(self.directory.glob("*.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:50]:
             try:
-                if path.stat().st_size>2_000_000: continue
+                if path.stat().st_size>32_000_000: continue
                 d=json.loads(path.read_text())
                 rows.append({k:d.get(k) for k in ("state","qualified","mode","config","max_slip_ms","max_skew_ms","system_energy","started","finished")} | {"id":path.stem,"pipeline_windows":[{k:run.get(k) for k in ("render_mode","started","finished")} for run in d.get("runs",[])]})
             except (OSError,ValueError):
@@ -164,6 +173,6 @@ class StressController:
         if len(run_id)!=32 or any(c not in "0123456789abcdef" for c in run_id):
             raise ValueError("Invalid run ID")
         p=self.directory/(run_id+".json")
-        if p.stat().st_size>2_000_000:
+        if p.stat().st_size>32_000_000:
             raise ValueError("Result too large")
         return json.loads(p.read_text())
