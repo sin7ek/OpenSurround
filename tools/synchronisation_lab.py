@@ -122,8 +122,12 @@ class SyncLab:
             return {"active":self.active,"stage":self.stage,"result":self.result,
                     "history":[p.stem for p in history]}
 
-    def start(self, cycles, mic_channel, level="legacy", purpose="timing"):
-        if purpose not in ("timing","level"):
+    def start(self, cycles, mic_channel, level="legacy", purpose="timing", fit_channel=None, fit_phase="unlabelled"):
+        if fit_phase not in ("unlabelled","before_reboot","after_reboot"):
+            raise ValueError("Invalid reboot phase")
+        if purpose=="fit" and (type(fit_channel) is not int or fit_channel not in CHANNELS or type(cycles) is not int or not 5<=cycles<=MAX_CYCLES):
+            raise ValueError("Select non-LFE channel and 5–20 cycles")
+        if purpose not in ("timing","level","fit"):
             raise ValueError("Invalid measurement purpose")
         if purpose == "level":
             cycles = 3
@@ -143,7 +147,8 @@ class SyncLab:
             if engine.get("active"):
                 raise RuntimeError("Stop playback first")
             mapped = [ch for ep in engine["endpoints"] if ep["connected"] for ch in ep["channels"]]
-            if any(mapped.count(ch)!=1 for ch in CHANNELS):
+            required = (fit_channel,) if purpose=="fit" else CHANNELS
+            if any(mapped.count(ch)!=1 for ch in required):
                 raise RuntimeError("All seven non-LFE channels must be uniquely routed and online")
             self.active = self.acoustic.active = True
             self.acoustic.mode = "sync"
@@ -151,21 +156,23 @@ class SyncLab:
             self.cancel.clear()
             self.stage = "preparing"
             self.result = None
-            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine,level,purpose),daemon=True).start()
+            threading.Thread(target=self.run,args=(devices[0]["device"],cycles,mic_channel,engine,level,purpose,fit_channel,fit_phase),daemon=True).start()
 
     def stop(self):
         self.cancel.set()
 
-    def run(self, device, cycles, mic_channel, before, level, purpose):
+    def run(self, device, cycles, mic_channel, before, level, purpose, fit_channel, fit_phase):
         run_id = uuid4().hex
         result = {"id":run_id,"started":time.time(),"cycles":cycles,"mic_channel":mic_channel+1,
                   "analysis_version":3,"purpose":purpose,"probe_level":level,"probe_peak_dbfs":round(20*np.log10(PEAK_LEVELS[level]/32767),2),"probe_version":VERSION,"rate":RATE,"engine_before":before,
                   "state":"failed"}
+        if purpose=="fit":
+            result.update(fit_channel=fit_channel,fit_phase=fit_phase,fit_client_id=next(ep["client_id"] for ep in before["endpoints"] if fit_channel in ep["channels"] and ep["connected"]))
         owned = None
         p = None
         timer = None
         try:
-            duration = cycles*(21 if purpose == 'level' else 7)+12
+            duration = cycles*(21 if purpose == 'level' else 3 if purpose=='fit' else 7)+12
             with tempfile.TemporaryFile() as err:
                 p = subprocess.Popen(["arecord","-q","-D",device,"-f","S24_3LE","-r","48000",
                     "-c","2","-d",str(duration),"-t","raw"],stdout=subprocess.PIPE,stderr=err)
@@ -189,8 +196,8 @@ class SyncLab:
                     with self.acoustic.lock:
                         self.acoustic.update_meter(raw)
                     if owned is None and frames >= RATE:
-                        mode = "level" if purpose == "level" else "sync"
-                        response = engine_request(self.socket,"start",cycles=cycles,mode=mode,level=level)
+                        mode = "level" if purpose == "level" else "fit" if purpose=="fit" else "sync"
+                        response = engine_request(self.socket,"start",cycles=cycles,mode=mode,level=level,channel=fit_channel if purpose=="fit" else None)
                         owned = response["started"]
                         if response.get("test",{}).get("mode")!=mode or response.get("test",{}).get("level")!=level:
                             raise RuntimeError("Engine update required")
@@ -211,6 +218,8 @@ class SyncLab:
             finished = after["result"]["finished"]
             changes = []
             for ep in after["endpoints"]:
+                if purpose=="fit" and ep["client_id"]!=result["fit_client_id"]:
+                    continue
                 old = prior[ep["client_id"]]
                 dc = ep["disconnects"]-old["disconnects"]
                 cc = ep["connects"]-old["connects"]
@@ -227,7 +236,11 @@ class SyncLab:
                 result["warning"] = "Endpoint connection changes after playback; inspect stream shutdown"
             self.stage = "analysing"
             result["background_dbfs"] = round(float(20*np.log10(max(np.sqrt(np.mean(samples[:RATE]**2)),1e-12))),2)
-            result.update(analyse_levels(samples,cycles,level) if purpose == "level" else analyse(samples,cycles,mic_channel))
+            if purpose=="fit":
+                from devicefit_acoustic import analyse_fit
+                result.update(analyse_fit(samples,cycles,fit_channel,level))
+            else:
+                result.update(analyse_levels(samples,cycles,level) if purpose == "level" else analyse(samples,cycles,mic_channel))
             result["state"] = "completed" if result["complete"] else "incomplete"
             if purpose == "level":
                 result["balance"] = level_balance(result)
