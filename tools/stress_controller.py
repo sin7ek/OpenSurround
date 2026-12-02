@@ -11,6 +11,49 @@ from opensurround.stress import StressConfig, run_stress
 from opensurround.network_model import NetworkConfig, simulate
 from system_energy import read_live, test_energy
 
+@dataclasses.dataclass(frozen=True)
+class ProtocolConfig:
+    endpoints: int = 4
+    render_mode: str = "buffered"
+    record_energy: bool = True
+
+    def __post_init__(self):
+        if type(self.endpoints) is not int or not 1<=self.endpoints<=4:
+            raise ValueError("Use 1–4 virtual stereo endpoints")
+        if self.render_mode not in ("live","prerender","buffered","all") or type(self.record_energy) is not bool:
+            raise ValueError("Invalid protocol benchmark settings")
+
+async def protocol_suite(config, progress, cancelled):
+    from opensurround.protocol_lab import run_loopback
+    modes = ("live","prerender","buffered") if config.render_mode=="all" else (config.render_mode,)
+    runs = []
+    for i,mode in enumerate(modes):
+        if cancelled(): break
+        progress({"protocol_mode":mode,"completed":i,"total":len(modes)})
+        before=read_live() if config.record_energy else {}
+        task=asyncio.create_task(run_loopback(config.endpoints,mode))
+        try:
+            while not task.done():
+                if cancelled():
+                    task.cancel()
+                    await asyncio.gather(task,return_exceptions=True)
+                    break
+                await asyncio.wait({task},timeout=.1)
+            if cancelled(): break
+            row=task.result()
+        except Exception as exc:
+            row={"qualified":False,"error":str(exc),"render_mode":mode}
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        row["system_energy"]=test_energy(before,read_live()) if config.record_energy else {"available":False,"reason":"Disabled"}
+        runs.append(row)
+        progress({"protocol_mode":mode,"completed":i+1,"total":len(modes)})
+    state="cancelled" if cancelled() else "completed" if len(runs)==len(modes) and all(r.get("qualified") for r in runs) else "failed"
+    return {"state":state,"qualified":state=="completed","runs":runs,"scope":"Authenticated Sendspin SDK loopback; no physical audio or Wi-Fi."}
+
+
 class StressController:
     def __init__(self, directory=None):
         self.directory = Path(directory or Path.home()/".local/share/opensurround/stress")
@@ -22,9 +65,9 @@ class StressController:
 
     def start(self, data):
         mode = data.get("mode","local")
-        if mode not in ("local","network"):
+        if mode not in ("local","network","protocol"):
             raise ValueError("Invalid benchmark mode")
-        cls = NetworkConfig if mode=="network" else StressConfig
+        cls = ProtocolConfig if mode=="protocol" else NetworkConfig if mode=="network" else StressConfig
         config = cls(**{k:data[k] for k in cls.__dataclass_fields__ if k in data and k!="chunk_ms"})
         with self.lock:
             if self.active:
@@ -42,9 +85,13 @@ class StressController:
             with self.lock:
                 self.latest = dict(point)
         try:
-            result = simulate(config,progress,self.cancel.is_set) if isinstance(config,NetworkConfig) else asyncio.run(run_stress(config,progress,self.cancel.is_set))
-            result["mode"] = "network" if isinstance(config,NetworkConfig) else "local"
-            result.update(config=dataclasses.asdict(config),started=started,finished=time.time(),system_energy=test_energy(before,read_live()))
+            if isinstance(config,ProtocolConfig):
+                result = asyncio.run(protocol_suite(config,progress,self.cancel.is_set))
+                result["mode"]="protocol"
+            else:
+                result = simulate(config,progress,self.cancel.is_set) if isinstance(config,NetworkConfig) else asyncio.run(run_stress(config,progress,self.cancel.is_set))
+                result["mode"] = "network" if isinstance(config,NetworkConfig) else "local"
+            result.update(config=dataclasses.asdict(config),started=started,finished=time.time(),system_energy=test_energy(before,read_live()) if not isinstance(config,ProtocolConfig) or config.record_energy else {"available":False,"reason":"Disabled"})
             self.directory.mkdir(parents=True,exist_ok=True)
             target = self.directory/(uuid.uuid4().hex+".json")
             tmp = target.with_suffix(".tmp")
