@@ -328,7 +328,7 @@ class Engine:
                     nominal_origin=end
                 nominal_due=nominal_origin+(count-preroll)*self.config.chunk_ms/1000 if nominal_origin is not None else None
                 monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((acquired-generate_start)*1000,3))
-                if guard is not None:guard.observe(timestamp)
+                if guard is not None:guard.observe(timestamp,chunk=count,preroll_chunks=preroll,commit_ms=round((end-begin)*1000,3))
                 count += 1
                 if count <= preroll:
                     continue
