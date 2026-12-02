@@ -335,13 +335,21 @@ class Engine:
                         await asyncio.sleep(tuning.injected_delay_ms/1000)
                         injected={"chunk":count,"requested_ms":tuning.injected_delay_ms,
                                   "actual_ms":round((loop.time()-delay_start)*1000,3)}
+                    if injected is not None and count==injected["chunk"]:
+                        monitor.stage('injected_delay_ms',injected["actual_ms"]/1000,count)
+                        timeline.begin_recovery()
                     timeline.check(expected,'before')
+                    sdk_begin=loop.time()
                     timestamp=await stream.commit_audio(play_start_us=expected)
+                    sdk_end=loop.time()
                     timeline.accept(expected,timestamp,chunk_frames)
                 else:
+                    sdk_begin=loop.time()
                     timestamp=await stream.commit_audio()
+                    sdk_end=loop.time()
                 end=loop.time()
-                monitor.stage('sdk_commit_ms',end-begin,count)
+                monitor.stage('sdk_commit_ms',sdk_end-sdk_begin,count)
+                monitor.stage('total_dispatch_ms',end-begin,count)
                 if timeline is not None:
                     # Signed deviation from target lead at handoff, in SDK clock domain.
                     slip=(timeline.lead_us-(expected-self.server.clock.now_us()))/1_000_000
@@ -350,8 +358,8 @@ class Engine:
                     if count==preroll:
                         nominal_origin=end
                     nominal_due=nominal_origin+(count-preroll)*self.config.chunk_ms/1000 if nominal_origin is not None else None
-                monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((acquired-generate_start)*1000,3))
-                if guard is not None:guard.observe(timestamp,chunk=count,preroll_chunks=preroll,commit_ms=round((end-begin)*1000,3))
+                monitor.record(count,ready,prepared,sdk_begin,sdk_end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((acquired-generate_start)*1000,3))
+                if guard is not None:guard.observe(timestamp,chunk=count,preroll_chunks=preroll,commit_ms=round((sdk_end-sdk_begin)*1000,3))
                 count += 1
                 if timeline is not None:
                     await measured_sleep(timeline.delay(),count-1)
