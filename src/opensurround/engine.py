@@ -28,12 +28,19 @@ LOG = logging.getLogger("opensurround.engine")
 
 
 class Engine:
-    def __init__(self, config, server):
+    def __init__(self, config, server, *, experimental_tuning=None):
         if not config.strict_client_ids:
             raise ValueError("Persistent engine requires distinct explicit client IDs")
         if any(not 0 <= c < 8 for ep in config.endpoints for c in ep.source_channels):
             raise ValueError("Reference engine requires channels 0–7")
-        if not 5 <= config.chunk_ms <= 100 or not 100 <= config.buffer_lead_ms <= 3000:
+        minimum_lead=100
+        if experimental_tuning is not None:
+            if (not experimental_tuning.experimental_low_latency or config.host!="127.0.0.1" or config.port!=0
+                    or config.chunk_ms!=experimental_tuning.pcm_chunk_ms
+                    or config.buffer_lead_ms!=experimental_tuning.send_ahead_ms):
+                raise ValueError("Experimental timing requires matching isolated loopback configuration")
+            minimum_lead=20
+        if not 5 <= config.chunk_ms <= 100 or not minimum_lead <= config.buffer_lead_ms <= 3000:
             raise ValueError("Invalid reference engine timing")
         self.config = config
         self.server = server
