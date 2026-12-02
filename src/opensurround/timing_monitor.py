@@ -32,7 +32,7 @@ class MetricSeries:
             return round(values[lo]+(values[hi]-values[lo])*(pos-lo),3)
         return {'count':self.count,'mean':round(self.total/self.count,3) if self.count else None,
                 'max':round(self.maximum,3) if self.maximum is not None else None,
-                'p50':percentile(.5),'p95':percentile(.95),'p99':percentile(.99),'p99_9':percentile(.999),
+                'p1':percentile(.01),'p5':percentile(.05),'p50':percentile(.5),'p95':percentile(.95),'p99':percentile(.99),'p99_9':percentile(.999),
                 'percentiles_complete':len(values)==self.count}
 
 
