@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from opensurround.stress import StressConfig, run_stress
 from opensurround.network_model import NetworkConfig, simulate
-from system_energy import read_live, test_energy
+from system_energy import read_live, test_energy, hardware_window
 
 @dataclasses.dataclass(frozen=True)
 class ProtocolConfig:
@@ -36,6 +36,7 @@ async def protocol_suite(config, progress, cancelled):
     for i,mode in enumerate(modes):
         if cancelled(): break
         progress({"protocol_mode":mode,"completed":i,"total":len(modes)})
+        started=time.time()
         before=read_live() if config.record_energy else {}
         if config.pattern=="tone" and config.seconds==1.5:
             task=asyncio.create_task(run_loopback(config.endpoints,mode))
@@ -58,6 +59,9 @@ async def protocol_suite(config, progress, cancelled):
                 task.cancel()
                 await asyncio.gather(task,return_exceptions=True)
         row["system_energy"]=test_energy(before,read_live()) if config.record_energy else {"available":False,"reason":"Disabled"}
+        row["started"]=started
+        row["finished"]=time.time()
+        row["hardware_telemetry"]=await asyncio.to_thread(hardware_window,started,row["finished"])
         runs.append(row)
         progress({"protocol_mode":mode,"completed":i+1,"total":len(modes)})
     state="cancelled" if cancelled() else "completed" if len(runs)==len(modes) and all(r.get("qualified") for r in runs) else "failed"
@@ -102,6 +106,7 @@ class StressController:
                 result = simulate(config,progress,self.cancel.is_set) if isinstance(config,NetworkConfig) else asyncio.run(run_stress(config,progress,self.cancel.is_set))
                 result["mode"] = "network" if isinstance(config,NetworkConfig) else "local"
             result.update(config=dataclasses.asdict(config),started=started,finished=time.time(),system_energy=test_energy(before,read_live()) if not isinstance(config,ProtocolConfig) or config.record_energy else {"available":False,"reason":"Disabled"})
+            result["hardware_telemetry"]=hardware_window(started,result["finished"])
             self.directory.mkdir(parents=True,exist_ok=True)
             target = self.directory/(uuid.uuid4().hex+".json")
             tmp = target.with_suffix(".tmp")
@@ -132,7 +137,7 @@ class StressController:
             try:
                 if path.stat().st_size>2_000_000: continue
                 d=json.loads(path.read_text())
-                rows.append({k:d.get(k) for k in ("state","qualified","mode","config","max_slip_ms","max_skew_ms","system_energy","finished")} | {"id":path.stem})
+                rows.append({k:d.get(k) for k in ("state","qualified","mode","config","max_slip_ms","max_skew_ms","system_energy","started","finished")} | {"id":path.stem,"pipeline_windows":[{k:run.get(k) for k in ("render_mode","started","finished")} for run in d.get("runs",[])]})
             except (OSError,ValueError):
                 continue
         return rows
