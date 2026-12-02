@@ -219,7 +219,7 @@ class Engine:
                 await asyncio.gather(self.task, return_exceptions=True)
             return self.status()
 
-    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy", source=None, prerender_budget_mib=256):
+    async def play(self, cycles, channel, mode="tone", level="legacy", pair=None, fit_mode="left", endpoint=None, render_mode="prerender", pacing="legacy", source=None, prerender_budget_mib=256, tuning=None):
         group = self.group
         stream = None
         producer=None
@@ -258,11 +258,11 @@ class Engine:
                 after=cpu_snapshot()
                 monitor.render={"duration_ms":round((after[0]-before[0])*1000,3),"bytes":sum(map(len,generator)),**cpu_delta(before,after)}
             if render_mode=="buffered":
-                capacity=max(2,math.ceil(500/self.config.chunk_ms))
+                capacity=max(2,math.ceil((tuning.producer_buffer_ms if tuning else 500)/self.config.chunk_ms))
                 producer=PCMBuffer(generator,capacity,chunk_frames*16)
                 producer.start()
-                await producer.prefill(max(1,math.ceil(250/self.config.chunk_ms)))
-                scheduler=FixedScheduler(self.config.chunk_ms,self.config.buffer_lead_ms)
+                await producer.prefill(max(1,math.ceil((tuning.producer_prefill_ms if tuning else 250)/self.config.chunk_ms)))
+                scheduler=FixedScheduler(self.config.chunk_ms,self.config.buffer_lead_ms,max_burst=tuning.catchup_burst if tuning else 4)
                 guard=TimestampGuard(self.config.chunk_ms)
             await self.reconcile()
             if not group.clients:
