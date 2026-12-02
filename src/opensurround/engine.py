@@ -226,6 +226,7 @@ class Engine:
         producer=None
         guard=None
         timeline=None
+        injected=None
         scheduler=None
         monitor = TimingMonitor(self.config.chunk_ms,render_mode,pacing)
         try:
@@ -275,6 +276,7 @@ class Engine:
                 guard=TimestampGuard(self.config.chunk_ms)
             monitor.begin(loop.time())
             nominal_origin=None
+            injected=None
             iterator=iter(generator) if producer is None else None
             async def measured_sleep(delay,index):
                 started=loop.time()
@@ -328,6 +330,11 @@ class Engine:
                 begin=loop.time()
                 if timeline is not None:
                     expected=timeline.timestamp()
+                    if tuning and tuning.injected_delay_ms and count==tuning.injected_delay_chunk:
+                        delay_start=loop.time()
+                        await asyncio.sleep(tuning.injected_delay_ms/1000)
+                        injected={"chunk":count,"requested_ms":tuning.injected_delay_ms,
+                                  "actual_ms":round((loop.time()-delay_start)*1000,3)}
                     timeline.check(expected,'before')
                     timestamp=await stream.commit_audio(play_start_us=expected)
                     timeline.accept(expected,timestamp,chunk_frames)
@@ -335,9 +342,14 @@ class Engine:
                     timestamp=await stream.commit_audio()
                 end=loop.time()
                 monitor.stage('sdk_commit_ms',end-begin,count)
-                if count==preroll:
-                    nominal_origin=end
-                nominal_due=nominal_origin+(count-preroll)*self.config.chunk_ms/1000 if nominal_origin is not None else None
+                if timeline is not None:
+                    # Signed deviation from target lead at handoff, in SDK clock domain.
+                    slip=(timeline.lead_us-(expected-self.server.clock.now_us()))/1_000_000
+                    nominal_due=end-slip
+                else:
+                    if count==preroll:
+                        nominal_origin=end
+                    nominal_due=nominal_origin+(count-preroll)*self.config.chunk_ms/1000 if nominal_origin is not None else None
                 monitor.record(count,ready,prepared,begin,end,nominal_due, end-nominal_due if nominal_due is not None else 0,timestamp,round((acquired-generate_start)*1000,3))
                 if guard is not None:guard.observe(timestamp,chunk=count,preroll_chunks=preroll,commit_ms=round((end-begin)*1000,3))
                 count += 1
@@ -387,6 +399,8 @@ class Engine:
             self.timing = monitor.report()
             if timeline is not None:
                 self.timing["master_timeline"]=timeline.report()
+                self.timing["master_timeline"]["injected_delay"]=injected
+                self.timing["pacing_reference"]="target_lead_at_sdk_handoff"
                 self.timing["timestamp_guard"]=guard.report()
             if producer is not None:
                 self.timing["buffer"]=producer.report()
