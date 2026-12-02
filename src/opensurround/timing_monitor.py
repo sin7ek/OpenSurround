@@ -78,3 +78,40 @@ class TimingMonitor:
                            "final_pacing_slip_ms":rows[-1][7] if rows else None,
                            "max_pacing_slip_ms":max((r[7] for r in rows),default=0)},
                 "limitations":"Monotonic server timestamps; commit completion is library handoff, not socket transmission or client playback. CPU process percent uses one core as 100%."}
+
+
+def correlate_acoustic(result):
+    """Align by nominal PCM frame position, not wall-clock capture start."""
+    from .sync_signal import RATE, NAMES, stereo_schedule, CHANNELS
+    trace=result["server_timing"]
+    rows=trace["chunks"]
+    if not rows:return {"points":[],"limitations":"No commit records"}
+    purpose=result.get("purpose")
+    if purpose=="stereo_fit":
+        offsets={NAMES[ch]:offset/RATE*1000 for ch,offset in stereo_schedule(result["fit_pair"],result["fit_mode"])}
+        period=3000
+    elif purpose=="fit":
+        offsets={NAMES[result["fit_channel"]]:0}
+        period=3000
+    else:
+        return {"points":[],"limitations":"Independent acoustic timing alignment currently supported for DeviceFit only"}
+    points=[]
+    anchors={}
+    for obs in result.get("observations",[]):
+        ch=obs["channel"]
+        if ch not in offsets or obs.get("relative_ms") is None:continue
+        pcm=(obs["cycle"]-1)*period+offsets[ch]
+        idx=int(pcm//trace["chunk_ms"])
+        if idx>=len(rows) or rows[idx][0]!=idx:continue
+        row=rows[idx]
+        # Commit intervals include deliberate initial preroll. Do not compare
+        # acoustic offsets to a fictitious uniform commit schedule in preroll.
+        if row[6] is not None and ch not in anchors:
+            anchors[ch]=(row[7],obs["relative_ms"])
+        anchor=anchors.get(ch)
+        points.append({"channel":ch,"cycle":obs["cycle"],"pcm_ms":pcm,
+                       "acoustic_ms":obs["relative_ms"],"quality":obs["quality"],
+                       "server_slip_ms":row[7]-anchor[0] if anchor and row[6] is not None else None,
+                       "acoustic_since_anchor_ms":obs["relative_ms"]-anchor[1] if anchor else None,
+                       "commit_ms":round(row[5]-row[4],3)})
+    return {"points":points,"limitations":"Aligned by source PCM chunk. Server pacing slip is relative to first post-preroll commit; acoustic offsets are relative to first detected probe. No absolute latency or causal attribution."}
