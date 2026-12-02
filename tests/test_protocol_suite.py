@@ -99,3 +99,21 @@ def test_repetitions_and_injection(monkeypatch):
 def test_invalid_experiment(kwargs):
     with pytest.raises(ValueError):
         ProtocolConfig(**kwargs)
+
+
+def test_sweep_expected_failure(monkeypatch):
+    async def fake(n,mode,seconds,pattern,progress,**kwargs):
+        t=kwargs.get("tuning",ProtocolConfig().tuning())
+        if t.injected_delay_ms>=t.send_ahead_ms:
+            return {"qualified":False,"server_timing":{"master_timeline":{"failure":{"phase":"before","frame_offset":2880,"lead_us":-1000}},"timestamp_guard":{"discontinuities":0}}}
+        return {"qualified":True}
+    monkeypatch.setattr(protocol_lab,"run_loopback",fake)
+    result=asyncio.run(protocol_suite(ProtocolConfig(seconds=10,pattern="multichannel",record_energy=False,sweep=True),lambda p:None,lambda:False))
+    assert len(result["runs"])==30
+    assert result["qualified"]
+    assert any(r["experiment_outcome"]=="expected_fail" and not r["qualified"] for r in result["runs"])
+
+@pytest.mark.parametrize("kwargs",[{"seconds":60},{"render_mode":"all"},{"repetitions":4}])
+def test_sweep_restrictions(kwargs):
+    with pytest.raises(ValueError):
+        ProtocolConfig(**({"seconds":10,"pattern":"multichannel","sweep":True}|kwargs))
