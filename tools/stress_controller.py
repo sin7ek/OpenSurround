@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import uuid
+import sys
 from pathlib import Path
 from opensurround.config import PipelineTuning
 from opensurround.stress import StressConfig, run_stress
@@ -119,6 +120,83 @@ async def protocol_suite(config, progress, cancelled):
     return {"state":state,"qualified":state=="completed","runs":runs,"sweep":config.sweep,"skipped":skipped,"scope":"Authenticated Sendspin SDK loopback; no physical audio or Wi-Fi."}
 
 
+@dataclasses.dataclass(frozen=True)
+class RtpConfig:
+    implementation: str = "rust"
+    endpoints: int = 4
+    seconds: int = 60
+    packet_us: int = 5000
+    lead_ms: int = 20
+    repetitions: int = 1
+
+    def __post_init__(self):
+        if self.implementation not in ("python","rust"):
+            raise ValueError("Invalid RTP implementation")
+        if type(self.endpoints) is not int or not 1<=self.endpoints<=6:
+            raise ValueError("Use 1–6 virtual stereo endpoints")
+        if type(self.seconds) is not int or self.seconds not in (10,60,300):
+            raise ValueError("Invalid RTP duration")
+        if type(self.packet_us) is not int or self.packet_us not in (1000,2500,3000,5000,7500):
+            raise ValueError("Invalid RTP packet duration")
+        if type(self.lead_ms) is not int or self.lead_ms not in (5,10,15,20,30,40,50,75,100,150,200):
+            raise ValueError("Invalid RTP lead")
+        if self.seconds*1000000%self.packet_us:
+            raise ValueError("Source requires whole RTP packets")
+        if type(self.repetitions) is not int or not 1<=self.repetitions<=5:
+            raise ValueError("Use 1–5 repetitions")
+
+
+async def rtp_suite(config, progress, cancelled):
+    root=Path(__file__).resolve().parents[1]
+    binary=root/"rust/target/release/opensurround-bench"
+    if config.implementation=="rust" and not binary.is_file():
+        raise ValueError("Build the Rust release benchmark first")
+    runs=[]
+    for i in range(config.repetitions):
+        if cancelled(): break
+        progress({"completed":i,"total":config.repetitions,"implementation":config.implementation})
+        cmd=([str(binary)] if config.implementation=="rust" else [sys.executable,"-m","opensurround.rtp_lab"])
+        cmd+=["--seconds",str(config.seconds),"--endpoints",str(config.endpoints),
+              "--packet-us",str(config.packet_us),"--lead-ms",str(config.lead_ms)]
+        started=time.time()
+        before=read_live()
+        proc=await asyncio.create_subprocess_exec(*cmd,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,cwd=root)
+        task=asyncio.create_task(proc.communicate())
+        try:
+            while not task.done():
+                if cancelled() or time.time()-started>config.seconds*4+60:
+                    if proc.returncode is None:
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(asyncio.shield(task),timeout=3)
+                    except asyncio.TimeoutError:
+                        if proc.returncode is None: proc.kill()
+                        await task
+                    break
+                await asyncio.wait({task},timeout=.2)
+            if cancelled(): break
+            stdout,stderr=await task
+            if proc.returncode!=0:
+                row={"qualified":False,"error":stderr.decode(errors="replace")[-2000:] or "RTP process failed"}
+            else:
+                row=json.loads(stdout)["runs"][0]
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            if not task.done():
+                await asyncio.gather(task,return_exceptions=True)
+        finished=time.time()
+        row.update(implementation=config.implementation,repetition=i+1,
+                   started=started,finished=finished,system_energy=test_energy(before,read_live()),
+                   hardware_telemetry=hardware_window(started,finished))
+        runs.append(row)
+        progress({"completed":i+1,"total":config.repetitions,"implementation":config.implementation})
+    state="cancelled" if cancelled() else "completed" if len(runs)==config.repetitions and all(r.get("qualified") for r in runs) else "failed"
+    return {"state":state,"qualified":state=="completed","runs":runs,
+            "scope":"Isolated RTP localhost; shared clock; no physical playback"}
+
+
 class StressController:
     def __init__(self, directory=None):
         self.directory = Path(directory or Path.home()/".local/share/opensurround/stress")
@@ -130,9 +208,9 @@ class StressController:
 
     def start(self, data):
         mode = data.get("mode","local")
-        if mode not in ("local","network","protocol"):
+        if mode not in ("local","network","protocol","rtp"):
             raise ValueError("Invalid benchmark mode")
-        cls = ProtocolConfig if mode=="protocol" else NetworkConfig if mode=="network" else StressConfig
+        cls = RtpConfig if mode=="rtp" else ProtocolConfig if mode=="protocol" else NetworkConfig if mode=="network" else StressConfig
         config = cls(**{k:data[k] for k in cls.__dataclass_fields__ if k in data and k!="chunk_ms"})
         with self.lock:
             if self.active:
@@ -150,7 +228,10 @@ class StressController:
             with self.lock:
                 self.latest = dict(point)
         try:
-            if isinstance(config,ProtocolConfig):
+            if isinstance(config,RtpConfig):
+                result = asyncio.run(rtp_suite(config,progress,self.cancel.is_set))
+                result["mode"]="rtp"
+            elif isinstance(config,ProtocolConfig):
                 result = asyncio.run(protocol_suite(config,progress,self.cancel.is_set))
                 result["mode"]="protocol"
             else:
