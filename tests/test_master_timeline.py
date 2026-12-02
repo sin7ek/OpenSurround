@@ -44,3 +44,19 @@ def test_sample_clock_and_pacing():
         c.now+=10000
     assert t.timestamp()==first+1_000_000
     assert t.delay()==0
+
+
+def test_lead_windows_and_percentiles():
+    c=Clock()
+    t=MasterTimeline(c,48000,1000)
+    for i in range(100):
+        ts=t.timestamp()
+        t.check(ts,"before")
+        c.now+=250000 if i==3 else 1000
+        t.accept(ts,ts,960)
+        c.now=max(c.now,t.timestamp()-1000000)
+    r=t.report()
+    assert len(r["lead_windows"])==2
+    assert r["lead_metrics_ms"]["after"]["count"]==100
+    assert r["lead_windows"][0]["after_min_us"]==750000
+    assert r["lead_metrics_ms"]["after"]["percentiles_complete"]
