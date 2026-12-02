@@ -16,7 +16,12 @@ class MasterTimeline:
         self.metrics={phase:MetricSeries() for phase in ("before","after")}
         self.windows=[]
         self.window=None
-        self.window_chunks=50
+        self.recovery=None
+        self.recovery_streak=0
+
+    def begin_recovery(self):
+        self.recovery={"start_us":self.clock.now_us(),"threshold_us":max(self.minimum_lead_us,int(self.lead_us*.95)),"required_consecutive":5,"elapsed_ms":None}
+        self.recovery_streak=0
 
     def timestamp(self):
         if self.origin_us is None:
@@ -53,6 +58,11 @@ class MasterTimeline:
             self.failure={"phase":"sdk_timestamp","frame_offset":self.frames,"expected_us":expected,"actual_us":actual}
             raise RuntimeError("SDK did not preserve explicit master timestamp")
         self.check(expected,"after")
+        if self.recovery is not None and self.recovery["elapsed_ms"] is None:
+            self.recovery_streak=self.recovery_streak+1 if expected-self.clock.now_us()>=self.recovery["threshold_us"] else 0
+            if self.recovery_streak>=self.recovery["required_consecutive"]:
+                self.recovery["elapsed_ms"]=(self.clock.now_us()-self.recovery["start_us"])/1000
+                self.recovery["frame_offset"]=self.frames
         self.frames+=frames
         self.commits+=1
 
@@ -61,4 +71,4 @@ class MasterTimeline:
                 "target_lead_us":self.lead_us,"minimum_lead_us":self.minimum_lead_us,
                 "min_before_us":self.min_before_us,"min_after_us":self.min_after_us,"failure":self.failure,
                 "lead_metrics_ms":{k:v.report() for k,v in self.metrics.items()},
-                "lead_windows":self.windows,"lead_windows_complete":self.frames//self.rate<=3600}
+                "recovery":self.recovery,"lead_windows":self.windows,"lead_windows_complete":self.frames//self.rate<=3600}
