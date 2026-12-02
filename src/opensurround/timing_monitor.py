@@ -3,9 +3,38 @@ import time
 import resource
 import os
 import math
+import heapq
+from array import array
 
 MAX_PCM_BYTES = 256 * 1024 * 1024
 MAX_ROWS = 60000
+MAX_METRIC_SAMPLES = 180000  # 60 minutes at 20 ms
+MAX_SPIKES = 20
+
+class MetricSeries:
+    def __init__(self):
+        self.values=array('d')
+        self.count=0
+        self.total=0.0
+        self.maximum=None
+    def add(self,value):
+        if value is None or not math.isfinite(value): return
+        self.count+=1
+        self.total+=value
+        self.maximum=value if self.maximum is None else max(self.maximum,value)
+        if len(self.values)<MAX_METRIC_SAMPLES: self.values.append(value)
+    def report(self):
+        values=sorted(self.values)
+        def percentile(p):
+            if not values or len(values)!=self.count: return None
+            pos=(len(values)-1)*p
+            lo=int(pos); hi=min(lo+1,len(values)-1)
+            return round(values[lo]+(values[hi]-values[lo])*(pos-lo),3)
+        return {'count':self.count,'mean':round(self.total/self.count,3) if self.count else None,
+                'max':round(self.maximum,3) if self.maximum is not None else None,
+                'p50':percentile(.5),'p95':percentile(.95),'p99':percentile(.99),'p99_9':percentile(.999),
+                'percentiles_complete':len(values)==self.count}
+
 
 def render_pcm(generator, max_bytes=MAX_PCM_BYTES):
     chunks=[]
@@ -52,33 +81,49 @@ class TimingMonitor:
         self.cpu_last=None
         self.render={}
         self.truncated=False
+        self.metrics={k:MetricSeries() for k in ('commit_ms','commit_gap_ms','generator_ms','pacing_slip_ms','prepare_ms')}
+        self.count=0
+        self.final_slip=None
+        self.spikes=[]
     def begin(self,now):
         self.zero=now
         self.cpu_last=cpu_snapshot()
     def record(self,index,ready,prepared,begin,end,nominal_due,slip,timestamp,generate_ms=None):
-        if len(self.rows)>=MAX_ROWS:
-            self.truncated=True
-            return
         ms=lambda t:round((t-self.zero)*1000,3) if t is not None else None
         timestamp=int(timestamp) if isinstance(timestamp,(int,float)) and math.isfinite(timestamp) else None
-        self.rows.append([index,index*self.chunk_ms,ms(ready),ms(prepared),ms(begin),ms(end),
-                          ms(nominal_due),round(slip*1000,3),timestamp,generate_ms])
+        row=[index,index*self.chunk_ms,ms(ready),ms(prepared),ms(begin),ms(end),
+             ms(nominal_due),round(slip*1000,3),timestamp,generate_ms]
+        self.count+=1
+        self.metrics['commit_ms'].add((end-begin)*1000)
+        if self.previous_end is not None:
+            self.metrics['commit_gap_ms'].add((end-self.previous_end)*1000)
+        self.previous_end=end
+        self.metrics['generator_ms'].add(generate_ms)
+        self.metrics['prepare_ms'].add((prepared-ready)*1000 if prepared is not None and ready is not None else None)
+        self.final_slip=row[7]
+        self.metrics['pacing_slip_ms'].add(row[7])
+        if nominal_due is not None:
+            item=(row[7],self.count,row)
+            if len(self.spikes)<MAX_SPIKES: heapq.heappush(self.spikes,item)
+            elif item[:2]>self.spikes[0][:2]: heapq.heapreplace(self.spikes,item)
+        if len(self.rows)<MAX_ROWS: self.rows.append(row)
+        else: self.truncated=True
         if self.cpu_last and time.monotonic()-self.cpu_last[0]>=1:
             current=cpu_snapshot()
             self.cpu.append({"elapsed_ms":ms(end),**cpu_delta(self.cpu_last,current)})
             self.cpu_last=current
     def report(self):
         rows=self.rows
-        gaps=[b[5]-a[5] for a,b in zip(rows,rows[1:])]
-        commits=[r[5]-r[4] for r in rows]
+        metrics={k:v.report() for k,v in self.metrics.items()}
         return {"schema_version":1,"render_mode":self.render_mode,"pacing":self.pacing,
                 "chunk_ms":self.chunk_ms,"render":self.render,"columns":self.columns,
                 "chunks":rows,"cpu":self.cpu,"truncated":self.truncated,
-                "summary":{"chunks":len(rows),"max_commit_ms":round(max(commits,default=0),3),
-                           "max_commit_gap_ms":round(max(gaps,default=0),3),
-                           "max_generator_ms":max((r[9] or 0 for r in rows),default=0),
-                           "final_pacing_slip_ms":rows[-1][7] if rows else None,
-                           "max_pacing_slip_ms":max((r[7] for r in rows),default=0)},
+                "summary":{"chunks":self.count,"trace_chunks":len(rows),"max_commit_ms":metrics['commit_ms']['max'] or 0,
+                           "max_commit_gap_ms":metrics['commit_gap_ms']['max'] or 0,
+                           "max_generator_ms":metrics['generator_ms']['max'] or 0,
+                           "final_pacing_slip_ms":self.final_slip,
+                           "max_pacing_slip_ms":metrics['pacing_slip_ms']['max'] or 0,
+                           "metrics":metrics,"top_pacing_spikes":[r for _,_,r in sorted(self.spikes,reverse=True)]},
                 "limitations":"Monotonic server timestamps; commit completion is library handoff, not socket transmission or client playback. CPU process percent uses one core as 100%."}
 
 
