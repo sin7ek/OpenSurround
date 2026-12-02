@@ -252,6 +252,15 @@ function protocolDiagnostics(result,wrap){
   }
   const spikes=run.server_timing?.summary?.top_pacing_spikes||[];
   if(spikes.length){details.append(tag('h4','Largest pacing spikes'),table(['Chunk','Source s','Slip ms','Commit ms'],spikes.map(r=>[r[0],number(r[1]/1000),number(r[7]),number(r[5]-r[4])])));}
+  const guard=run.server_timing?.timestamp_guard;
+  if(guard){
+   details.append(tag('h4','Sender timestamp guard'));
+   details.append(tag('p','Exact step '+(guard.step_us??'—')+' µs · '+guard.checked_intervals+' intervals checked · '+guard.discontinuities+' discontinuities'));
+   const fields=e=>[e.chunk,e.phase,e.previous_us??'—',e.expected_us??'—',e.actual_us??'—',e.delta_us??'—',number(e.commit_ms)];
+   const headers=['Chunk (0-based)','Phase','Previous µs','Expected µs','Actual µs','Δ µs','Commit ms'];
+   if(guard.failure){const warning=tag('p','Guard stopped playback: '+guard.failure.reason);warning.className='error';details.open=true;details.append(warning,table(headers,[fields(guard.failure)]))}
+   if(guard.startup?.length){const startup=tag('details','');startup.append(tag('summary','First '+guard.startup.length+' sender timestamps'),table(headers,guard.startup.map(fields)));details.append(startup)}
+  }
   const endpoints=run.endpoints||[];
   details.append(tag('h4','Receiver timestamp diagnostics'));
   if(!endpoints.some(r=>r.timestamp_diagnostics)){details.append(tag('p','Detailed timestamp records unavailable for this run.'))}
