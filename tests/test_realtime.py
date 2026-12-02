@@ -68,3 +68,20 @@ def test_timestamp_guard():
 def test_timestamp_missing():
     with pytest.raises(RuntimeError,match="Missing"):
         TimestampGuard(20).observe(None)
+
+
+def test_producer_stage_accounting():
+    async def run():
+        b=PCMBuffer(iter([b"x"*16]*4),2,16)
+        b.start()
+        try:
+            while await b.take(1) is not None:
+                pass
+        finally:
+            assert await b.close()
+        report=b.report()
+        assert report["generation_ms"]["count"]==4
+        assert report["enqueue_wait_ms"]["count"]==4
+        assert report["generation_ms"]["max"]>=0
+        assert report["enqueue_wait_ms"]["max"]>=0
+    asyncio.run(run())
