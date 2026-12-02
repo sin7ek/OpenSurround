@@ -27,6 +27,7 @@ class ProtocolConfig:
     injected_delay_ms: int = 0
     injected_delay_chunk: int = 3
     repetitions: int = 1
+    sweep: bool = False
 
     def tuning(self):
         return PipelineTuning(self.producer_buffer_ms,self.producer_prefill_ms,self.send_ahead_ms,self.catchup_burst,self.injected_delay_ms,self.injected_delay_chunk)
@@ -37,6 +38,8 @@ class ProtocolConfig:
         if self.render_mode not in ("live","prerender","buffered","all") or type(self.record_energy) is not bool:
             raise ValueError("Invalid protocol benchmark settings")
         self.tuning()
+        if type(self.sweep) is not bool or (self.sweep and (self.seconds!=10 or self.pattern!='multichannel' or self.render_mode=='all' or self.repetitions>3)):
+            raise ValueError('Sweep requires 10 s multichannel, one pipeline and 1–3 repetitions')
         if type(self.repetitions) is not int or not 1<=self.repetitions<=5 or self.seconds*self.repetitions>3600:
             raise ValueError('Use 1–5 repetitions, at most 60 source minutes per pipeline')
         if self.injected_delay_ms and self.injected_delay_chunk>=round(self.seconds*50):
@@ -54,21 +57,22 @@ async def protocol_suite(config, progress, cancelled):
     if config.render_mode == "all" and not prerender_allowed(config.seconds,config.prerender_budget_mib,available_memory()):
         modes = ("live","buffered")
         skipped.append({"render_mode":"prerender","reason":"Selected PCM budget or available RAM safety reserve"})
-    tuning=config.tuning()
-    options={"tuning":tuning} if tuning!=PipelineTuning() else {}
-    if config.prerender_budget_mib!=256: options["prerender_budget_mib"]=config.prerender_budget_mib
-    modes = modes * config.repetitions
+    combinations=[(lead,delay) for lead in (100,200,300,500,1000) for delay in (0,50,100,250,500,1000)] if config.sweep else [(config.send_ahead_ms,config.injected_delay_ms)]
+    jobs=[(mode,lead,delay,rep) for lead,delay in combinations for rep in range(1,config.repetitions+1) for mode in modes]
     runs = []
-    for i,mode in enumerate(modes):
+    for i,(mode,lead,delay,rep) in enumerate(jobs):
         if cancelled(): break
-        progress({"protocol_mode":mode,"completed":i,"total":len(modes)})
+        tuning=dataclasses.replace(config.tuning(),send_ahead_ms=lead,injected_delay_ms=delay)
+        options={"tuning":tuning} if tuning!=PipelineTuning() else {}
+        if config.prerender_budget_mib!=256: options["prerender_budget_mib"]=config.prerender_budget_mib
+        progress({"protocol_mode":mode,"completed":i,"total":len(jobs),"lead_ms":lead,"delay_ms":delay})
         started=time.time()
         before=read_live() if config.record_energy else {}
         if config.pattern=="tone" and config.seconds==1.5:
             task=asyncio.create_task(run_loopback(config.endpoints,mode,**options))
         else:
             task=asyncio.create_task(run_loopback(config.endpoints,mode,config.seconds,config.pattern,
-                lambda point:progress({"protocol_mode":mode,"completed":i,"total":len(modes),**point}), **options))
+                lambda point:progress({"protocol_mode":mode,"completed":i,"total":len(jobs),**point}), **options))
         try:
             while not task.done():
                 if cancelled():
@@ -85,14 +89,21 @@ async def protocol_suite(config, progress, cancelled):
                 task.cancel()
                 await asyncio.gather(task,return_exceptions=True)
         row["system_energy"]=test_energy(before,read_live()) if config.record_energy else {"available":False,"reason":"Disabled"}
-        row["repetition"]=i//(len(modes)//config.repetitions)+1
+        row["repetition"]=rep
+        if config.sweep:
+            row["sweep_case"]={"lead_ms":lead,"delay_ms":delay}
+            failure=(row.get("server_timing") or {}).get("master_timeline",{}).get("failure") or {}
+            expected=delay>=lead
+            guard=(row.get("server_timing") or {}).get("timestamp_guard") or {}
+            correct_abort=(failure.get("phase")=="before" and failure.get("frame_offset")==config.injected_delay_chunk*960 and failure.get("lead_us",50000)<50000 and guard.get("discontinuities")==0 and not row.get("qualified"))
+            row["experiment_outcome"]=("expected_fail" if correct_abort else "unexpected_pass" if row.get("qualified") else "unexpected_fail") if expected else ("pass" if row.get("qualified") else "unexpected_fail")
         row["started"]=started
         row["finished"]=time.time()
         row["hardware_telemetry"]=await asyncio.to_thread(hardware_window,started,row["finished"])
         runs.append(row)
-        progress({"protocol_mode":mode,"completed":i+1,"total":len(modes)})
-    state="cancelled" if cancelled() else "completed" if len(runs)==len(modes) and all(r.get("qualified") for r in runs) else "failed"
-    return {"state":state,"qualified":state=="completed","runs":runs,"skipped":skipped,"scope":"Authenticated Sendspin SDK loopback; no physical audio or Wi-Fi."}
+        progress({"protocol_mode":mode,"completed":i+1,"total":len(jobs)})
+    state="cancelled" if cancelled() else "completed" if len(runs)==len(jobs) and all(r.get("experiment_outcome") in ("pass","expected_fail") if config.sweep else r.get("qualified") for r in runs) else "failed"
+    return {"state":state,"qualified":state=="completed","runs":runs,"sweep":config.sweep,"skipped":skipped,"scope":"Authenticated Sendspin SDK loopback; no physical audio or Wi-Fi."}
 
 
 class StressController:
@@ -162,7 +173,7 @@ class StressController:
             return rows
         for path in sorted(self.directory.glob("*.json"),key=lambda p:p.stat().st_mtime,reverse=True)[:50]:
             try:
-                if path.stat().st_size>32_000_000: continue
+                if path.stat().st_size>64_000_000: continue
                 d=json.loads(path.read_text())
                 rows.append({k:d.get(k) for k in ("state","qualified","mode","config","max_slip_ms","max_skew_ms","system_energy","started","finished")} | {"id":path.stem,"pipeline_windows":[{k:run.get(k) for k in ("render_mode","started","finished")} for run in d.get("runs",[])]})
             except (OSError,ValueError):
