@@ -34,3 +34,7 @@ Five-minute run: 172,800,000 stereo frames total; 691.2 MB PCM; all 12 reference
 ## Open issues
 
 No claim of bit-perfect physical playback. No formal ranking of pipeline performance. Hardware II finalisation adds cgroup-v2 service CPU/memory, block-device throughput and completed-request latency, browser-local threshold alerts, throttle counter increases, and a low-load RAPL estimate. Protocol Lab shares the dashboard cgroup; a separate per-benchmark process breakdown is not available. Low-load estimate is not verified idle. SMART trend history remains separate from live overview alerts. Tests written; full runtime validation pending. Old hardware history cannot be reconstructed. Optional monitors must fail gracefully. Do not weaken timestamp validation to hide the intermittent failure.
+
+## Endurance comparison memory budget
+
+All-mode protocol comparisons run Live and Buffered even if Prerender is ineligible; skipped modes are explicitly exported and displayed. PCM budgets: 256 MiB default, 768 MiB, 1 GiB, 3 GiB. Prerender is guarded by source byte size and Linux MemAvailable with 25% extra PCM headroom plus 512 MiB reserve; this is not an OOM guarantee or a cgroup memory check. 15-minute PCM needs ~659 MiB and 60-minute PCM ~2637 MiB. Engine default for non-protocol callers remains 256 MiB. Regression tests written; extended runs not yet validated. Existing timing trace cap of 60,000 chunks limits 60-minute timing summaries to the first ~20 minutes; PCM qualification remains full duration. Address this in Audio Engine Diagnostics.
