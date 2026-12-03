@@ -1,0 +1,131 @@
+//! Experimental finite-session UDP lab. Both peers need an agreed clock origin.
+//! Receiver hashes scheduled PCM, not physical audio. Use only a trusted LAN.
+use opensurround_bench::{JitterBuffer,Packet,Timeline,RATE};
+use serde_json::json;
+use sha2::{Sha256,Digest};
+use std::{env,io,net::{UdpSocket,SocketAddr},time::Duration};
+
+fn now()->io::Result<u64>{
+    let mut t=libc::timespec{tv_sec:0,tv_nsec:0};
+    if unsafe{libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)}!=0{return Err(io::Error::last_os_error());}
+    Ok(t.tv_sec as u64*1_000_000_000+t.tv_nsec as u64)
+}
+fn wait_until(t:u64)->io::Result<()>{
+    loop{let n=now()?;if n>=t{return Ok(());}
+        std::thread::sleep(Duration::from_nanos(t-n));}
+}
+fn private(a:SocketAddr)->bool{
+    matches!(a.ip(),std::net::IpAddr::V4(v) if v.is_private()||v.is_loopback()) && a.port()>=1024
+}
+fn sample(f:u64,c:usize)->i16{(((f*(17+c as u64*6)+c as u64*997)%4093) as i32-2046) as i16}
+fn encode(b:&mut [u8],f:u64,step:usize,id:u32){
+    b[0]=128;b[1]=96;
+    b[2..4].copy_from_slice(&((f/step as u64) as u16).to_be_bytes());
+    b[4..8].copy_from_slice(&(f as u32).to_be_bytes());
+    b[8..12].copy_from_slice(&id.to_be_bytes());
+    for i in 0..step{for c in 0..2{
+        let at=12+i*4+c*2;
+        b[at..at+2].copy_from_slice(&sample(f+i as u64,(id as usize-1)*2+c).to_be_bytes());
+    }}
+}
+fn expected(total:u64,id:u32)->String{
+    let mut h=Sha256::new();let mut b=[0u8;3840];
+    for f in (0..total).step_by(960){
+        let n=(total-f).min(960) as usize;
+        for i in 0..n{for c in 0..2{
+            let at=i*4+c*2;b[at..at+2].copy_from_slice(&sample(f+i as u64,(id as usize-1)*2+c).to_le_bytes());
+        }}
+        h.update(&b[..n*4]);
+    }format!("{:x}",h.finalize())
+}
+fn send(bind:SocketAddr,targets:&[SocketAddr],origin:u64,total:u64,step:usize)->Result<(),Box<dyn std::error::Error>>{
+    let s=UdpSocket::bind(bind)?;
+    let mut b=vec![0;12+step*4];let mut max_slip=0;let mut sent=0u64;
+    let timeline=Timeline::new(origin,0);
+    for f in (0..total).step_by(step){
+        let due=timeline.deadline_ns(f+step as u64).ok_or("deadline overflow")?;
+        wait_until(due)?;
+        for (i,target) in targets.iter().enumerate(){
+            encode(&mut b,f,step,(i+1) as u32);
+            s.send_to(&b,target)?;sent+=1;
+        }
+        max_slip=max_slip.max(now()?.saturating_sub(due));
+    }
+    println!("{}",json!({"mode":"send","sent_packets":sent,"max_sender_slip_ms":max_slip as f64/1e6,"scope":"synthetic native UDP sender"}));
+    Ok(())
+}
+fn receive(bind:SocketAddr,peer:SocketAddr,origin:u64,total:u64,step:usize,lead:u64,id:u32)->Result<(),Box<dyn std::error::Error>>{
+    let s=UdpSocket::bind(bind)?;s.connect(peer)?;
+    let capacity=((lead*48+step as u64-1)/step as u64+8) as usize;
+    let mut j=JitterBuffer::new(step,total,id,capacity)?;
+    let timeline=Timeline::new(origin,lead*1_000_000);
+    let mut buf=[0u8;2048];let mut out=vec![0;step*4];
+    let mut hash=Sha256::new();let mut max_slip=0;let mut deadline_rejected=0u64;
+    let mut min_reserve=i128::MAX;
+    while j.next_frame()<total{
+        let due=timeline.deadline_ns(j.next_frame()).ok_or("deadline overflow")?;
+        let n=now()?;
+        if n>=due{
+            max_slip=max_slip.max(n-due);
+            j.take_due(&mut out).map_err(|_|"playout buffer error")?;
+            hash.update(&out);continue;
+        }
+        s.set_read_timeout(Some(Duration::from_nanos((due-n).min(100_000_000))))?;
+        match s.recv(&mut buf){
+            Ok(len)=>{
+                let received=now()?;
+                if let Ok(p)=Packet::parse(&buf[..len]){
+                    if let Some(deadline)=timeline.deadline_ns(p.frame as u64){
+                        if p.ssrc==id && p.frames()==step && (p.frame as u64)<total &&
+                           p.frame as u64%step as u64==0 && p.sequence==(p.frame as u64/step as u64) as u16 {
+                            let reserve=i128::from(deadline)-i128::from(received);
+                            min_reserve=min_reserve.min(reserve);
+                            if reserve<0{deadline_rejected+=1;continue;}
+                        }
+                    }
+                }
+                j.insert(&buf[..len]);
+            },
+            Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
+            Err(e)=>return Err(e.into())
+        }
+    }
+    let stats=j.stats();let actual=format!("{:x}",hash.finalize());let expected=expected(total,id);
+    let qualified=actual==expected&&stats.concealed==0&&stats.invalid==0&&stats.too_far==0&&deadline_rejected==0&&stats.late==0&&max_slip<=1_000_000;
+    println!("{}",serde_json::to_string_pretty(&json!({"mode":"receive","qualified":qualified,"ssrc":id,
+      "frames":j.next_frame(),"sha256":actual,"expected_sha256":expected,"pcm_match":actual==expected,
+      "played_packets":stats.played,"concealed_packets":stats.concealed,"reordered_packets":stats.reordered,
+      "duplicate_packets":stats.duplicates,"late_packets_observed":stats.late+deadline_rejected,
+      "invalid_packets":stats.invalid,"overflow_packets":stats.too_far,"buffer_high_water_packets":stats.high_water,
+      "buffer_capacity_packets":capacity,"max_playout_scheduler_slip_ms":max_slip as f64/1e6,
+      "min_observed_arrival_reserve_ms":(min_reserve!=i128::MAX).then_some(min_reserve as f64/1e6),
+      "scope":"Userspace receive timestamp and scheduled hash sink; 1 ms scheduler-slip threshold; no physical audio; packets after final deadline not observed"}))?);
+    Ok(())
+}
+fn main()->Result<(),Box<dyn std::error::Error>>{
+    let a:Vec<_>=env::args().collect();
+    if a.len()<2{return Err("Use now, send or receive".into());}
+    if a[1]=="now" {println!("{}",now()?);return Ok(());}
+    if a.len()<7{return Err("send BIND ORIGIN_NS SECONDS PACKET_US TARGET... (at least one); receive BIND ORIGIN_NS SECONDS PACKET_US PEER LEAD_MS SSRC".into());}
+    let bind:SocketAddr=a[2].parse()?;let origin:u64=a[3].parse()?;
+    let seconds:u64=a[4].parse()?;let us:u64=a[5].parse()?;
+    if !private(bind)||![10,60,300].contains(&seconds)||![1000,2500,3000,5000,7500].contains(&us){return Err("Invalid configuration".into());}
+    let n=now()?;
+    if origin<n||origin-n>120_000_000_000{return Err("Origin must be in the next 120 seconds on this device's monotonic clock".into());}
+    let total=seconds*RATE;let step=(RATE*us/1_000_000) as usize;
+    if total%step as u64!=0{return Err("Whole packets required".into());}
+    match a[1].as_str(){
+        "send"=>{
+            let targets:Vec<SocketAddr>=a[6..].iter().map(|s|s.parse()).collect::<Result<_,_>>()?;
+            if targets.is_empty()||targets.len()>6||targets.iter().any(|a|!private(*a))||
+                targets.iter().enumerate().any(|(i,a)|targets[..i].contains(a)){return Err("Use 1–6 distinct private targets".into());}
+            send(bind,&targets,origin,total,step)
+        },
+        "receive" if a.len()==9=>{
+            let peer:SocketAddr=a[6].parse()?;let lead:u64=a[7].parse()?;let id:u32=a[8].parse()?;
+            if !private(peer)||!(1..=200).contains(&lead)||!(1..=6).contains(&id){return Err("Invalid receiver configuration".into());}
+            receive(bind,peer,origin,total,step,lead,id)
+        },
+        _=>Err("Invalid mode or argument count".into())
+    }
+}
