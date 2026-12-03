@@ -127,7 +127,10 @@ fn send(bind:SocketAddr,targets:&[SocketAddr],origin:u64,total:u64,step:usize)->
         }
         let slip=now()?.saturating_sub(due);max_slip=max_slip.max(slip);slips.push(slip);
     }
-    normal_priority()?;let cpu_end=cpu_ns()?;let post=scheduling()?;let diag=diagnostics(&slips,step);
+    normal_priority()?;let cpu_end=cpu_ns()?;let post=scheduling()?;
+    // All supported leads are <=200 ms. Delay expensive reporting until after the nominal session end.
+    let report_at=origin.checked_add(total*1_000_000_000/RATE).and_then(|n|n.checked_add(500_000_000)).ok_or("report deadline overflow")?;
+    wait_until(report_at)?;let diag=diagnostics(&slips,step);
     println!("{}",json!({"scheduling":sched,"post_scheduling":post,"process_cpu_window_s":cpu_end.saturating_sub(cpu_start) as f64/1e9,"deadline_diagnostics":diag,"mode":"send","sent_packets":sent,"max_sender_slip_ms":max_slip as f64/1e6,"scheduler":"absolute_clock_nanosleep","sender_slip":distribution(&mut slips),"scope":"synthetic native UDP sender"}));
     Ok(())
 }
@@ -181,7 +184,9 @@ fn receive(bind:SocketAddr,peer:SocketAddr,origin:u64,total:u64,step:usize,lead:
             Err(e)=>return Err(e.into())
         }
     }
-    normal_priority()?;let cpu_end=cpu_ns()?;let post=scheduling()?;let diag=diagnostics(&slips,step);
+    normal_priority()?;let cpu_end=cpu_ns()?;let post=scheduling()?;
+    let report_at=origin.checked_add(total*1_000_000_000/RATE).and_then(|n|n.checked_add(500_000_000)).ok_or("report deadline overflow")?;
+    wait_until(report_at)?;let diag=diagnostics(&slips,step);
     let stats=j.stats();let actual=format!("{:x}",hash.finalize());
     let qualified=actual==expected&&stats.concealed==0&&stats.invalid==0&&stats.too_far==0&&deadline_rejected==0&&stats.late==0&&max_slip<=1_000_000;
     println!("{}",serde_json::to_string_pretty(&json!({"scheduling":sched,"post_scheduling":post,"process_cpu_window_s":cpu_end.saturating_sub(cpu_start) as f64/1e9,"deadline_diagnostics":diag,"mode":"receive","qualified":qualified,"ssrc":id,
