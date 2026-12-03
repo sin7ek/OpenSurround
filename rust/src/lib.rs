@@ -204,3 +204,6 @@ mod timeline_tests {
         assert_eq!(Timeline::new(u64::MAX,1).deadline_ns(0),None);
     }
 }
+
+#[cfg(any(target_os="linux",target_os="android"))]
+pub mod network;
