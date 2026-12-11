@@ -11,7 +11,9 @@ from acoustic_session import sweep_wav
 RATE = 48000
 
 
-def noise_wav(kind):
+def noise_wav(kind, peak_dbfs=-24):
+    if peak_dbfs not in (-30,-24,-21,-18,-15,-12):
+        raise ValueError('Invalid test signal level')
     if kind not in ("left","right","sub","combined"):
         raise ValueError("Invalid channel selection")
     n = RATE * 8
@@ -21,7 +23,7 @@ def noise_wav(kind):
     spec = np.zeros(len(f), dtype=complex)
     spec[band] = np.exp(1j*rng.uniform(0,2*np.pi,band.sum())) / np.sqrt(f[band])
     x = np.fft.irfft(spec,n)
-    x *= 10**(-24/20)/np.max(np.abs(x))
+    x *= 10**(peak_dbfs/20)/np.max(np.abs(x))
     fade = np.linspace(0,1,RATE//10)
     x[:len(fade)] *= fade
     x[-len(fade):] *= fade[::-1]
@@ -42,11 +44,14 @@ def guidance(rms, peak, background, clipped=0):
     snr = rms-background
     if clipped or peak > -6 or rms > -18:
         state = "lower"
-    elif rms < -55 or snr < 25:
+    elif rms < -55 or snr < 15:
         state = "raise_or_reduce_noise"
+    elif snr < 25:
+        state = "acceptable"
     else:
         state = "ready"
     return {"state":state,"rms_dbfs":rms,"peak_dbfs":peak,"estimated_snr_db":snr,
+            "quality":("insufficient" if state in ("lower","raise_or_reduce_noise") else "acceptable" if snr<25 else "good" if snr<35 else "excellent"),
             "units":"dBFS; absolute SPL not validated"}
 
 
@@ -114,16 +119,16 @@ def evaluate_level(samples):
     result=guidance(rms,peak,background,int(np.count_nonzero(np.abs(x)>=.999999)))
     result["background_dbfs"]=background
     result["stability_db"]=float(max(db(np.sqrt(p)) for p in powers[i:i+3])-min(db(np.sqrt(p)) for p in powers[i:i+3]))
-    if result["state"]=="ready" and result["stability_db"]>3:
+    if result["state"] in ("ready","acceptable") and result["stability_db"]>3:
         result["state"]="unstable"
     return result
 
 
 class Playback:
-    def __init__(self, local_ip, device, kind, level=False):
+    def __init__(self, local_ip, device, kind, level=False, peak_dbfs=-24):
         self.local_ip=local_ip
         self.device=device
-        self.data=noise_wav(kind) if level else sweep_wav(kind)
+        self.data=noise_wav(kind, peak_dbfs) if level else sweep_wav(kind)
         self.offer=None
         self.lock=threading.Lock()
         self.closed=False
