@@ -25,7 +25,7 @@ def request(url, peer, method="GET", body=None, headers=None):
     u = endpoint(url, peer)
     conn = http.client.HTTPConnection(peer, u.port or 80, timeout=2)
     try:
-        conn.request(method, u.path or "/" + ("?" + u.query if u.query else ""),
+        conn.request(method, (u.path or "/") + ("?" + u.query if u.query else ""),
                      body=body, headers=headers or {})
         response = conn.getresponse()
         data = response.read(262145)
