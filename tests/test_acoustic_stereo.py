@@ -66,3 +66,41 @@ def test_stereo_diagnostics():
         stereo_diagnostics([l,r,dict(c,metadata={"eq":"on"})])
     with pytest.raises(ValueError):
         stereo_diagnostics([l,l,r])
+
+
+def test_spatial_analysis():
+    from acoustic_stereo import spatial_analysis
+    f=np.geomspace(20,20000,480)
+    def run(id,db,position):
+        return dict(id=id,kind="combined",mic_channel=0,calibration=90,
+                    sweep_peak_dbfs=-18,metadata={"position":position,"eq":"off"},
+                    points=np.column_stack((f,db)).tolist())
+    peak=-peq_db(f,85,-6,2)
+    a=run("a",peak-30,"MLP")
+    b=run("b",peak-31,"Left")
+    report=spatial_analysis([a,b],25,200,0,True)
+    assert report["count"]==2
+    assert report["persistent_peaks"]
+    assert report["after"]<report["before"]
+    assert all(v["after"]<=v["before"]+1e-8 for v in report["positions"])
+    assert all(v["gain_db"]<0 for v in report["filters"])
+    p=np.asarray(report["points"])
+    assert np.all(p[:,1]>=p[:,2]-1e-8)
+    assert np.all(p[:,1]<=p[:,3]+1e-8)
+    np.testing.assert_allclose(p[:,5],1,atol=1e-8)
+    with pytest.raises(ValueError):
+        spatial_analysis([a,a])
+    with pytest.raises(ValueError):
+        spatial_analysis([a,dict(b,kind="left")])
+    with pytest.raises(ValueError):
+        spatial_analysis([a,dict(b,metadata={"eq":"on"})])
+
+
+def test_spatial_no_boost_for_nulls():
+    from acoustic_stereo import spatial_analysis
+    f=np.geomspace(20,20000,480)
+    db=peq_db(f,80,-9,3)-30
+    runs=[dict(id=str(i),kind="combined",points=np.column_stack((f,db)).tolist()) for i in range(2)]
+    report=spatial_analysis(runs,25,200,0,True)
+    assert report["persistent_dips"]
+    assert report["filters"]==[]
