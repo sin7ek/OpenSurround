@@ -215,3 +215,77 @@ def stereo_diagnostics(runs, low=25, high=300, lift=6, optimize=False):
             report["filters"][k]={"filters":filters,"before":float(np.sqrt(np.mean((measured-target)**2))),"after":float(np.sqrt(np.mean((prediction-target)**2)))}
         report["diagnostics"].append("Channel filters are fronts-only predictions, not a combined 2.1 correction. Do not apply until sub-output routing is confirmed; verify all channels after any change.")
     return report
+
+
+def spatial_analysis(runs, low=25, high=200, lift=6, optimize=False):
+    """Equal-weight spatial energy average and conservative common-path cuts."""
+    if not all(type(v) in (int,float) and np.isfinite(v) for v in (low,high,lift)) or not (20 <= low < high <= 300 and 0 <= lift <= 12):
+        raise ValueError("Invalid spatial correction range")
+    if not 2 <= len(runs) <= 6 or len({r["id"] for r in runs}) != len(runs):
+        raise ValueError("Select two to six distinct position measurements")
+    ref=runs[0]
+    if any(r.get("kind")!="combined" for r in runs):
+        raise ValueError("Spatial analysis requires combined measurements with identical speaker configuration")
+    grid=np.geomspace(low,high,240)
+    mid=np.geomspace(500,8000,100)
+    curves=[]
+    anchors=[]
+    for r in runs:
+        if any(r.get(k)!=ref.get(k) for k in ("mic_channel","calibration","sweep_peak_dbfs")):
+            raise ValueError("Different capture settings; repeat with the same microphone and sweep amplitude")
+        for k in ("routing","phase","gain","crossover","slope","eq"):
+            if r.get("metadata",{}).get(k)!=ref.get("metadata",{}).get(k):
+                raise ValueError("Different reported "+k+"; select one configuration only")
+        p=np.asarray(r["points"],dtype=float)
+        if p.ndim!=2 or p.shape[1]!=2 or not np.isfinite(p).all() or np.any(p[:,0]<=0) or np.any(np.diff(p[:,0])<=0) or p[0,0]>low or p[-1,0]<8000:
+            raise ValueError("Insufficient frequency coverage; increase lower limit")
+        curves.append(np.interp(np.log(grid),np.log(p[:,0]),p[:,1]))
+        anchors.append(np.interp(np.log(mid),np.log(p[:,0]),p[:,1]))
+    m=np.asarray(curves)
+    def energy(x):
+        maximum=np.max(x,axis=0)
+        return maximum+10*np.log10(np.mean(10**((x-maximum)/10),axis=0))
+    anchor=float(np.median(energy(np.asarray(anchors))))
+    target=anchor+lift*np.clip(np.log2(200/grid)/3,0,1)
+    residual=m-target
+    avg=energy(m)-target
+    minimum=np.min(residual,axis=0)
+    maximum=np.max(residual,axis=0)
+    spread=maximum-minimum
+    def regions(mask,values):
+        edges=np.flatnonzero(np.diff(np.r_[False,mask,False]))
+        out=[]
+        for a,b in zip(edges[::2],edges[1::2]):
+            if b-a<3: continue
+            i=a+int(np.argmax(np.abs(values[a:b])))
+            out.append(dict(low=float(grid[a]),high=float(grid[b-1]),frequency=float(grid[i]),db=float(values[i])))
+        return sorted(out,key=lambda v:abs(v["db"]),reverse=True)
+    filters=[]
+    delta=np.zeros_like(grid)
+    before=np.sqrt(np.mean(residual**2,axis=1))
+    if optimize:
+        bank=[(float(c),q,g,peq_db(grid,c,g,q)) for c in np.geomspace(low,high,40) for q in (.7,1,1.4,2,3,4) for g in (-1,-2,-3,-4,-5,-6)]
+        for _ in range(3):
+            current=np.mean((residual+delta)**2,axis=1)
+            best=None
+            for c,q,g,d in bank:
+                total=delta+d
+                if np.min(total)<-9: continue
+                scores=np.mean((residual+total)**2,axis=1)
+                # Every position must improve or remain unchanged at every iteration.
+                if np.any(scores>current+1e-9): continue
+                score=float(np.mean(scores))
+                if score<float(np.mean(current))-.025 and (best is None or score<best[0]):
+                    best=(score,c,q,g,total)
+            if best is None: break
+            _,c,q,g,delta=best
+            filters.append(dict(frequency=c,q=q,gain_db=g))
+    after=np.sqrt(np.mean((residual+delta)**2,axis=1))
+    return dict(count=len(runs),low=low,high=high,lift=lift,anchor=anchor,
+        points=np.column_stack((grid,avg,minimum,maximum,avg+delta,spread)).tolist(),
+        persistent_peaks=regions(minimum>=3,minimum),
+        persistent_dips=regions(maximum<=-3,maximum),
+        variable_regions=regions(spread>=6,spread),
+        positions=[dict(id=r["id"],label=r.get("label",r["id"]),position=r.get("metadata",{}).get("position",""),before=float(b),after=float(a)) for r,b,a in zip(runs,before,after)],
+        filters=filters,before=float(np.sqrt(np.mean(before**2))),after=float(np.sqrt(np.mean(after**2))),
+        qualification="Equal-weight energy average; shared midband anchor, no individual level matching. Persistent means all selected positions exceed +3 or fall below -3 dB; variable means spread >=6 dB. Confirm identical hardware, EQ, routing and gain manually. Common-path magnitude prediction only; verify with new sweeps.")
