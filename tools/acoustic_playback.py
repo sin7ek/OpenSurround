@@ -95,3 +95,54 @@ class AudioOffer:
             self.timer.cancel()
             self.server.shutdown()
             self.server.server_close()
+
+
+def evaluate_level(samples):
+    """Use loudest three contiguous seconds after the initial noise-floor sample."""
+    x=np.asarray(samples,dtype=float)
+    if len(x)<RATE*5 or not np.isfinite(x).all():
+        raise ValueError("Invalid level capture")
+    def db(v):
+        return float(20*np.log10(max(float(v),1e-12)))
+    background=db(np.sqrt(np.mean(x[:RATE]**2)))
+    windows=x[RATE:len(x)//RATE*RATE].reshape(-1,RATE)
+    powers=np.mean(windows**2,axis=1)
+    i=int(np.argmax(np.convolve(powers,np.ones(3)/3,mode="valid")))
+    selected=windows[i:i+3]
+    rms=db(np.sqrt(np.mean(selected**2)))
+    peak=db(np.max(np.abs(x)))
+    result=guidance(rms,peak,background,int(np.count_nonzero(np.abs(x)>=.999999)))
+    result["background_dbfs"]=background
+    result["stability_db"]=float(max(db(np.sqrt(p)) for p in powers[i:i+3])-min(db(np.sqrt(p)) for p in powers[i:i+3]))
+    if result["state"]=="ready" and result["stability_db"]>3:
+        result["state"]="unstable"
+    return result
+
+
+class Playback:
+    def __init__(self, local_ip, device, kind, level=False):
+        self.local_ip=local_ip
+        self.device=device
+        self.data=noise_wav(kind) if level else sweep_wav(kind)
+        self.offer=None
+        self.lock=threading.Lock()
+        self.closed=False
+
+    def play(self):
+        from acoustic_dlna import play
+        with self.lock:
+            if self.closed:
+                return
+            self.offer=AudioOffer(self.local_ip,self.device["peer"],self.data)
+            play(self.device,self.offer.url)
+
+    def close(self):
+        from acoustic_dlna import stop
+        with self.lock:
+            self.closed=True
+            if self.offer:
+                try:
+                    stop(self.device)
+                finally:
+                    self.offer.close()
+                    self.offer=None
