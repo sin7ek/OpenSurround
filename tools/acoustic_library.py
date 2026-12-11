@@ -55,6 +55,42 @@ class MeasurementLibrary:
                 continue
         return sorted(rows, key=lambda x:x["created"], reverse=True)
 
+    def _trash_path(self, run_id):
+        if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
+            raise ValueError("Invalid measurement ID")
+        directory = self.directory / "trash"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        return directory / (run_id + ".json")
+
+    def trash(self, run_id):
+        self.read(run_id)
+        destination = self._trash_path(run_id)
+        if destination.exists():
+            raise ValueError("Measurement already in trash")
+        os.rename(self.directory / (run_id + ".json"), destination)
+
+    def restore(self, run_id):
+        source = self._trash_path(run_id)
+        destination = self.directory / (run_id + ".json")
+        if destination.exists():
+            raise ValueError("Measurement already exists")
+        if len(list(self.directory.glob("*.json"))) >= 500:
+            raise RuntimeError("Measurement library full (500 runs)")
+        os.rename(source, destination)
+
+    def trashed(self):
+        directory = self.directory / "trash"
+        if not directory.exists():
+            return []
+        rows = []
+        for path in directory.glob("*.json"):
+            try:
+                run = json.loads(path.read_text())
+                rows.append({k: run[k] for k in ("id","created","label","kind","correlation")})
+            except (OSError, ValueError, KeyError):
+                continue
+        return sorted(rows, key=lambda x:x["created"], reverse=True)
+
     def text_export(self, run_id):
         run = self.read(run_id)
         return "* Frequency (Hz) Relative transfer (dB); not SPL; no phase\n" + "".join(
