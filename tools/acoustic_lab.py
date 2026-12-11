@@ -238,10 +238,15 @@ class AcousticLab:
             if level_channel is not None:
                 from acoustic_playback import evaluate_level
                 result["level"] = evaluate_level(samples[:,level_channel])
+                result["level"]["microphone_channels"] = [evaluate_level(samples[:,i]) for i in range(samples.shape[1])]
+                if playback:
+                    result["level"]["signal"] = playback.signal_stats
             if sweep_request:
                 from acoustic_session import analyze_capture
                 kind, channel, profile, label = sweep_request
-                response = analyze_capture(samples, kind, channel, profile)
+                response = analyze_capture(samples, kind, channel, profile, playback.peak_dbfs if playback else -30)
+                if playback:
+                    response["signal"] = playback.signal_stats
                 result["response"] = self.library.save(response, label)
         except Exception as exc:
             result = {"state":"failed","error":str(exc),"finished":time.time()}
