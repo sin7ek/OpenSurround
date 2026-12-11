@@ -143,7 +143,7 @@ class AcousticLab:
                     "meter":self.meter,"result":self.result,"mode":self.mode,
                     "meter_time":self.meter_time}
 
-    def start(self, seconds=10, sweep_request=None):
+    def start(self, seconds=10, sweep_request=None, playback=None, level_channel=None):
         if type(seconds) is not int or not 1 <= seconds <= 30:
             raise ValueError("Capture duration must be 1–30 seconds")
         with self.lock:
@@ -153,12 +153,13 @@ class AcousticLab:
             if len(devices)!=1:
                 raise RuntimeError("Connect exactly one supported USB measurement microphone")
             self.active, self.result, self.meter = True, None, None
-            self.mode = "sweep" if sweep_request else "capture"
+            self.mode = "level" if level_channel is not None else ("sweep" if sweep_request else "capture")
+            self.stop_event.clear()
             self.hold = None
             self.meter_time = None
-            threading.Thread(target=self.capture,args=(devices[0]["device"],seconds,sweep_request),daemon=True).start()
+            threading.Thread(target=self.capture,args=(devices[0]["device"],seconds,sweep_request,playback,level_channel),daemon=True).start()
 
-    def start_sweep(self, kind, channel, orientation, volume_ack, label=''):
+    def start_sweep(self, kind, channel, orientation, volume_ack, label='', playback=None):
         from acoustic_session import reference
         reference(kind)
         if not isinstance(label, str) or len(label) > 120:
@@ -173,15 +174,28 @@ class AcousticLab:
             profile = next((p for p in self.profiles() if p["orientation"] == orientation), None)
             if profile is None:
                 raise ValueError("Import the selected microphone calibration first")
-            self.start(20, (kind, channel, profile, label))
+            self.start(20, (kind, channel, profile, label), playback)
 
-    def capture(self, device, seconds, sweep_request=None):
+    def capture(self, device, seconds, sweep_request=None, playback=None, level_channel=None):
+        playback_thread = None
+        playback_errors = []
+        def play_after_capture():
+            try:
+                playback.play()
+            except Exception as exc:
+                playback_errors.append(str(exc))
+                self.stop_capture()
+
         # Fixed native format. No browser-controlled command or output path.
         try:
             with tempfile.TemporaryFile() as err:
                 p = subprocess.Popen(["arecord","-q","-D",device,"-f","S24_3LE","-r","48000",
                                       "-c","2","-d",str(seconds),"-t","raw"],
                                      stdout=subprocess.PIPE,stderr=err)
+                with self.lock:
+                    self.process = p
+                    if self.stop_event.is_set():
+                        p.terminate()
                 timer = threading.Timer(seconds+5,p.kill)
                 timer.start()
                 chunks = []
@@ -191,6 +205,9 @@ class AcousticLab:
                         if not raw:
                             break
                         chunks.append(raw)
+                        if playback and playback_thread is None and len(chunks) >= 20 and not self.stop_event.is_set():
+                            playback_thread = threading.Thread(target=play_after_capture, daemon=True)
+                            playback_thread.start()
                         with self.lock:
                             self.update_meter(raw)
                     code = p.wait(timeout=2)
@@ -204,12 +221,23 @@ class AcousticLab:
                 diagnostics = err.read(4096).decode("utf-8","replace")
                 if code or diagnostics.strip():
                     raise RuntimeError(diagnostics.strip() or f"arecord exit {code}")
+            if playback_thread:
+                playback_thread.join(timeout=5)
+                if playback_thread.is_alive():
+                    raise RuntimeError("Renderer command timed out")
+            if playback_errors:
+                raise RuntimeError(playback_errors[0])
+            if self.stop_event.is_set():
+                raise RuntimeError("Capture cancelled")
             samples = unpack_pcm(b"".join(chunks))
             if len(samples) != seconds*RATE:
                 raise RuntimeError("Unexpected capture length")
             result = {"state":"completed","seconds":seconds,"frames":len(samples),
                       "channels":levels(samples),"finished":time.time(),
                       "units":"dBFS (not calibrated SPL)"}
+            if level_channel is not None:
+                from acoustic_playback import evaluate_level
+                result["level"] = evaluate_level(samples[:,level_channel])
             if sweep_request:
                 from acoustic_session import analyze_capture
                 kind, channel, profile, label = sweep_request
@@ -218,10 +246,22 @@ class AcousticLab:
         except Exception as exc:
             result = {"state":"failed","error":str(exc),"finished":time.time()}
         finally:
+            if playback:
+                try:
+                    playback.close()
+                except Exception as exc:
+                    result = {"state":"failed","error":str(exc),"finished":time.time()}
             with self.lock:
+                self.process = None
                 self.result = result
                 self.active = False
                 self.mode = None
+
+    def stop_capture(self):
+        with self.lock:
+            self.stop_event.set()
+            if self.process is not None and self.process.poll() is None:
+                self.process.terminate()
 
     def update_meter(self, raw):
         reading = levels(unpack_pcm(raw))
