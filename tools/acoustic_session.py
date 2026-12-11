@@ -43,6 +43,11 @@ def analyze_capture(samples, kind, channel, profile):
     confidence = float(valid[start] / max(np.linalg.norm(x)*np.linalg.norm(segment), 1e-12))
     if confidence < .05 or np.sqrt(np.mean(segment**2)) < 1e-5:
         raise ValueError("No sufficiently detectable sweep")
+    noise = float(np.sqrt(np.mean(y[:min(start, RATE//4)]**2)))
+    signal = float(np.sqrt(np.mean(segment**2)))
+    snr = float(20*np.log10(signal/max(noise, 1e-12)))
+    if snr < 15:
+        raise ValueError("Sweep too quiet relative to pre-sweep noise")
     f, db = transfer(x, y, profile["points"] if profile else None)
     if kind == "sub":
         db, f = db[f <= 280], f[f <= 280]
@@ -56,6 +61,6 @@ def analyze_capture(samples, kind, channel, profile):
         if len(v):
             points.append([float(np.sqrt(lo*hi)), float(10*np.log10(np.mean(10**(v/10))))])
     return {"kind":kind, "mic_channel":channel, "calibration":profile["orientation"] if profile else None,
-            "correlation":confidence, "points":points,
+            "correlation":confidence, "estimated_snr_db":snr, "points":points,
             "units":"relative transfer dB, not SPL",
             "qualification":"experimental magnitude; clock mismatch and repeatability not validated"}
