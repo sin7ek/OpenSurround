@@ -27,3 +27,23 @@ def test_cut_only():
     result = recommend_cuts(f, m, np.zeros_like(f), [45], [3])
     assert result[0] == dict(frequency=45., q=3., gain_db=-5.)
     assert recommend_cuts(f, -m, np.zeros_like(f), [45], [3]) == []
+
+
+def test_candidate_analysis():
+    from acoustic_stereo import analyze_candidates
+    f=np.geomspace(20,20000,240)
+    peak=-peq_db(f,80,-6,2)
+    def run(id, values):
+        return dict(id=id,label=id,kind="combined",mic_channel=0,calibration=90,
+                    sweep_peak_dbfs=-18,points=np.column_stack((f,values)).tolist())
+    a=run("a",peak-30)
+    b=run("b",np.zeros_like(f)-35)
+    result=analyze_candidates([a,b],"a",30,200,0,True)
+    assert result["ranking"][0]["id"]=="b"
+    assert result["after"]<result["before"]
+    assert all(-6<=v["gain_db"]<0 for v in result["filters"])
+    assert len(result["filters"])<=3
+    with pytest.raises(ValueError):
+        analyze_candidates([a,dict(b,kind="sub")],"a",30,200,0)
+    with pytest.raises(ValueError):
+        analyze_candidates([a,b],"a",200,30,0)
