@@ -94,6 +94,13 @@ def main():
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("Invalid request")
+                if self.path == "/api/acoustic/spatial":
+                    from acoustic_stereo import spatial_analysis
+                    ids = data.get("ids")
+                    if not isinstance(ids, list) or not 2 <= len(ids) <= 6:
+                        raise ValueError("Select two to six position measurements")
+                    self.reply_json(spatial_analysis([acoustic.library.read(i) for i in ids], data.get("low"), data.get("high"), data.get("lift"), data.get("optimize") is True))
+                    return
                 if self.path == "/api/acoustic/stereo":
                     from acoustic_stereo import stereo_diagnostics
                     ids = data.get("ids")
