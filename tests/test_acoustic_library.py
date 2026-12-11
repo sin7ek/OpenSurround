@@ -50,3 +50,19 @@ def test_protected_reference_and_trash(tmp_path):
     assert library.trashed() == []
     with pytest.raises(ValueError):
         library.trash("../secret")
+
+
+def test_session_metadata(tmp_path):
+    library = MeasurementLibrary(tmp_path)
+    run = library.save({"kind":"combined","correlation":.8,"points":[[20,-5]]},
+                       "Baseline", {"session":"Experiment 002", "phase":"135°"})
+    assert library.list()[0]["metadata"]["session"] == "Experiment 002"
+    updated = library.set_metadata(run["id"], {"session":"Experiment 002","phase":"150°"})
+    assert updated["points"] == run["points"]
+    assert updated["created"] == run["created"]
+    assert library.read(run["id"])["metadata"]["phase"] == "150°"
+    with pytest.raises(ValueError):
+        library.set_metadata(run["id"], {"phase":150})
+    with pytest.raises(ValueError):
+        library.set_metadata(run["id"], {"unknown":"x"})
+    assert library.read(run["id"]) == updated
