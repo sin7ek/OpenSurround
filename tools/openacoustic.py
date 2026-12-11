@@ -99,7 +99,7 @@ def main():
                     ids = data.get("ids")
                     if not isinstance(ids, list) or not 2 <= len(ids) <= 6:
                         raise ValueError("Select two to six position measurements")
-                    self.reply_json(spatial_analysis([acoustic.library.read(i) for i in ids], data.get("low"), data.get("high"), data.get("lift"), data.get("optimize") is True))
+                    self.reply_json(spatial_analysis([acoustic.library.read(i) for i in ids], data.get("low"), data.get("high"), data.get("lift"), data.get("optimize") is True, strategy=data.get("strategy","strict"), mlp_id=data.get("mlp_id"), mlp_weight=data.get("mlp_weight",60), tolerance=data.get("tolerance",.5), profiles=data.get("profiles")))
                     return
                 if self.path == "/api/acoustic/stereo":
                     from acoustic_stereo import stereo_diagnostics
