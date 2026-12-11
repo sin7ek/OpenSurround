@@ -1,7 +1,8 @@
-import threading
 #!/usr/bin/env python3
 """Read-only local OpenSurround dashboard. No root or extra dependencies."""
 import argparse
+import threading
+import time
 import hmac
 import secrets
 import base64
@@ -555,6 +556,7 @@ def main():
             server.serve_forever()
         finally:
             sync.stop()
+            acoustic.stop_capture()
             acoustic.stop_monitor()
             controller.stop()
 
