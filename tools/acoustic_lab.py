@@ -141,7 +141,7 @@ class AcousticLab:
                     "meter":self.meter,"result":self.result,"mode":self.mode,
                     "meter_time":self.meter_time}
 
-    def start(self, seconds=10):
+    def start(self, seconds=10, sweep_request=None):
         if type(seconds) is not int or not 1 <= seconds <= 30:
             raise ValueError("Capture duration must be 1–30 seconds")
         with self.lock:
@@ -151,12 +151,27 @@ class AcousticLab:
             if len(devices)!=1:
                 raise RuntimeError("Connect exactly one supported USB measurement microphone")
             self.active, self.result, self.meter = True, None, None
-            self.mode = "capture"
+            self.mode = "sweep" if sweep_request else "capture"
             self.hold = None
             self.meter_time = None
-            threading.Thread(target=self.capture,args=(devices[0]["device"],seconds),daemon=True).start()
+            threading.Thread(target=self.capture,args=(devices[0]["device"],seconds,sweep_request),daemon=True).start()
 
-    def capture(self, device, seconds):
+    def start_sweep(self, kind, channel, orientation, volume_ack):
+        from acoustic_session import reference
+        reference(kind)
+        if type(channel) is not int or channel not in (0, 1):
+            raise ValueError("Select microphone hardware channel")
+        if type(orientation) is not int or orientation not in (0, 90):
+            raise ValueError("Select calibration orientation")
+        if volume_ack is not True:
+            raise ValueError("Confirm safe listening volume")
+        with self.lock:
+            profile = next((p for p in self.profiles() if p["orientation"] == orientation), None)
+            if profile is None:
+                raise ValueError("Import the selected microphone calibration first")
+            self.start(20, (kind, channel, profile))
+
+    def capture(self, device, seconds, sweep_request=None):
         # Fixed native format. No browser-controlled command or output path.
         try:
             with tempfile.TemporaryFile() as err:
@@ -191,6 +206,10 @@ class AcousticLab:
             result = {"state":"completed","seconds":seconds,"frames":len(samples),
                       "channels":levels(samples),"finished":time.time(),
                       "units":"dBFS (not calibrated SPL)"}
+            if sweep_request:
+                from acoustic_session import analyze_capture
+                kind, channel, profile = sweep_request
+                result["response"] = analyze_capture(samples, kind, channel, profile)
         except Exception as exc:
             result = {"state":"failed","error":str(exc),"finished":time.time()}
         finally:
