@@ -114,8 +114,15 @@ def main():
                             acoustic.library.restore(data.get("id"))
                     self.reply_json({"accepted":True})
                     return
+                if self.path == "/api/acoustic/protect":
+                    with dlna_lock:
+                        result = acoustic.library.protect(data.get("id"), data.get("protected"))
+                    self.reply_json(result)
+                    return
                 if self.path == "/api/acoustic/rename":
-                    self.reply_json(acoustic.library.rename(data.get("id"), data.get("label")))
+                    with dlna_lock:
+                        result = acoustic.library.rename(data.get("id"), data.get("label"))
+                    self.reply_json(result)
                     return
                 if self.path == "/api/acoustic/import":
                     self.reply_json(acoustic.import_profile(data.get("text"), data.get("orientation")))
