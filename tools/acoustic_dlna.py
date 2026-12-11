@@ -1,5 +1,7 @@
 """Local UPnP renderer discovery. Never changes renderer volume."""
 import http.client
+import json
+import subprocess
 import ipaddress
 import socket
 import time
@@ -109,3 +111,20 @@ def play(device, url):
 
 def stop(device):
     action(device,"Stop")
+
+
+def interfaces():
+    """Enumerate active private IPv4 addresses using Debian's iproute2."""
+    rows = json.loads(subprocess.check_output(
+        ["ip","-j","-4","addr","show","up"], text=True, timeout=3))
+    result = []
+    networks = [ipaddress.ip_network(n) for n in
+                ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")]
+    for row in rows:
+        for addr in row.get("addr_info", []):
+            if addr.get("family") != "inet" or addr.get("scope") != "global":
+                continue
+            ip = ipaddress.IPv4Address(addr["local"])
+            if any(ip in net for net in networks):
+                result.append({"interface":row["ifname"],"ip":str(ip)})
+    return result
