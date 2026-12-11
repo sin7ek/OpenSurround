@@ -14,6 +14,9 @@ def test_guidance():
     assert guidance(-65,-50,-85)["state"]=="raise_or_reduce_noise"
     assert guidance(-12,-2,-70)["state"]=="lower"
     assert guidance(-35,-20,-45)["state"]=="raise_or_reduce_noise"
+    assert guidance(-52.1,-40,-71)["state"]=="acceptable"
+    assert guidance(-35,-20,-75)["quality"]=="excellent"
+    assert guidance(-35,-20,-65)["quality"]=="good"
 
 
 def test_level():
@@ -43,3 +46,22 @@ def test_renderer_description():
         endpoint("http://127.0.0.1/control","127.0.0.1")
     with pytest.raises(ValueError):
         endpoint("http://192.168.1.6/control","192.168.1.5")
+
+
+def test_selectable_noise_level():
+    def peak(level):
+        with wave.open(io.BytesIO(noise_wav("combined",level))) as w:
+            x=np.frombuffer(w.readframes(w.getnframes()),dtype="<i2")
+        return float(np.max(np.abs(x)))
+    assert peak(-30)<peak(-24)<peak(-21)<peak(-18)
+    assert peak(-12)<=8231
+    with pytest.raises(ValueError):
+        noise_wav("combined",0)
+
+
+def test_interfaces(monkeypatch):
+    import acoustic_dlna
+    monkeypatch.setattr(acoustic_dlna.subprocess,"check_output",lambda *a,**kw:
+        '[{"ifname":"enp3s0","addr_info":[{"family":"inet","scope":"global","local":"192.168.1.140"}]},'
+        '{"ifname":"lo","addr_info":[{"family":"inet","scope":"host","local":"127.0.0.1"}]}]')
+    assert acoustic_dlna.interfaces()==[{"interface":"enp3s0","ip":"192.168.1.140"}]
