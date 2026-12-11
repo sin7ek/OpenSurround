@@ -104,3 +104,22 @@ def test_spatial_no_boost_for_nulls():
     report=spatial_analysis(runs,25,200,0,True)
     assert report["persistent_dips"]
     assert report["filters"]==[]
+
+
+def test_hybrid_profile_simulator():
+    from acoustic_stereo import spatial_analysis
+    f=np.geomspace(20,20000,480)
+    peak=-peq_db(f,85,-6,2)
+    runs=[dict(id=str(i),kind="combined",points=np.column_stack((f,peak-30+i*.1)).tolist()) for i in range(5)]
+    profiles=[{"name":"Flat","filters":[]},{"name":"Cut","filters":[{"frequency":85,"gain_db":-6,"q":2}]}]
+    d=spatial_analysis(runs,25,200,0,True,strategy="hybrid",mlp_id="2",mlp_weight=60,tolerance=.5,profiles=profiles)
+    np.testing.assert_allclose(d["weights"],[.1,.1,.6,.1,.1])
+    assert d["weighted_after"]<=d["weighted_before"]
+    assert all(p["after"]<=p["before"]+.5000001 for p in d["positions"])
+    assert abs(d["simulations"][0]["weighted"]-d["weighted_before"])<1e-8
+    assert d["simulations"][1]["weighted"]<d["simulations"][0]["weighted"]
+    assert len(d["filters"])<=3
+    with pytest.raises(ValueError):
+        spatial_analysis(runs,strategy="hybrid",mlp_id="missing")
+    with pytest.raises(ValueError):
+        spatial_analysis(runs,profiles=[{"name":"Boost","filters":[{"frequency":85,"gain_db":6,"q":2}]}])
