@@ -154,3 +154,64 @@ def analyze_candidates(runs, reference_id, low, high, lift, optimize=False):
             total+=delta
         report.update(filters=filters,before=float(np.sqrt(np.mean(ref_residual**2))),after=float(np.sqrt(np.mean(residual**2))),prediction=np.column_stack((grid,ref_residual,residual)).tolist())
     return report
+
+
+def stereo_diagnostics(runs, low=25, high=300, lift=6, optimize=False):
+    """Compare isolated L/R magnitudes at a common gain, optionally with L+R.
+    Combined must be measured with the sub physically muted and identical routing.
+    No complex phase is inferred from individual magnitude curves.
+    """
+    if not all(type(v) in (int,float) and np.isfinite(v) for v in (low,high,lift)) or not (20 <= low < high <= 300 and 0 <= lift <= 12):
+        raise ValueError("Invalid stereo correction range")
+    by_kind = {r.get("kind"):r for r in runs}
+    if len(by_kind)!=len(runs) or not {"left","right"} <= set(by_kind) or set(by_kind)-{"left","right","combined"}:
+        raise ValueError("Select exactly one left and right run, optionally one combined fronts-only run")
+    left=by_kind["left"]
+    for r in runs:
+        if any(r.get(k)!=left.get(k) for k in ("mic_channel","calibration","sweep_peak_dbfs")):
+            raise ValueError("Incompatible capture settings; repeat at the same sweep level")
+        for k in ("position","routing","eq"):
+            if r.get("metadata",{}).get(k)!=left.get("metadata",{}).get(k):
+                raise ValueError("Different reported "+k+"; select comparable measurements")
+    grid=np.geomspace(low,high,160)
+    mid=np.geomspace(500,8000,100)
+    full=np.geomspace(max(25,low),8000,240)
+    def interp(r,f):
+        p=np.asarray(r["points"],dtype=float)
+        if p.ndim!=2 or p.shape[1]!=2 or not np.isfinite(p).all() or np.any(p[:,0]<=0) or np.any(np.diff(p[:,0])<=0) or p[0,0]>f[0] or p[-1,0]<f[-1]:
+            raise ValueError("Measurement does not cover requested frequency range")
+        return np.interp(np.log(f),np.log(p[:,0]),p[:,1])
+    l,r=(interp(by_kind[k],full) for k in ("left","right"))
+    balance=float(np.median(interp(left,mid)-interp(by_kind["right"],mid)))
+    report={"left":left["id"],"right":by_kind["right"]["id"],"balance_db":balance,
+            "bands":[],"diagnostics":[],"points":np.column_stack((full,l,r,l-r)).tolist(),
+            "qualification":"Relative magnitude at one position. Verify identical amplifier gain, sub muted, EQ and routing. No synchronized phase or absolute SPL."}
+    for a,b in [(25,60),(60,120),(120,300),(300,1000),(1000,4000),(4000,8000)]:
+        f=full[(full>=a)&(full<=b)]
+        if len(f):
+            delta=interp(left,f)-interp(by_kind["right"],f)
+            report["bands"].append(dict(low=a,high=b,median=float(np.median(delta)),rms=float(np.sqrt(np.mean(delta**2)))))
+    report["diagnostics"].append("Midband level difference (L minus R): %.2f dB; do not adjust balance until repeatability is checked."%balance)
+    if "combined" in by_kind:
+        combined=interp(by_kind["combined"],grid)
+        ll,rr=(interp(by_kind[k],grid) for k in ("left","right"))
+        # At equal source amplitudes, combined below either isolated channel
+        # can indicate cancellation. This is not a phase measurement.
+        deficit=combined-np.maximum(ll,rr)
+        i=int(np.argmin(deficit))
+        report["combined"]=by_kind["combined"]["id"]
+        report["combined_below_stronger"]={"frequency":float(grid[i]),"db":float(deficit[i])}
+        report["diagnostics"].append("Combined vs stronger isolated speaker: minimum %.2f dB at %.1f Hz. If negative and repeatable, investigate interference."%(deficit[i],grid[i]))
+    if optimize:
+        anchor=float(np.median(np.concatenate([interp(by_kind[k],mid) for k in ("left","right")])))
+        target=anchor+lift*np.clip(np.log2(200/grid)/3,0,1)
+        report["filters"]={}
+        for k in ("left","right"):
+            measured=interp(by_kind[k],grid)
+            filters=recommend_cuts(grid,measured,target,np.geomspace(low,high,32),(.7,1,1.4,2,3,4),max_filters=2,max_cut=3,max_hz=high)
+            prediction=measured.copy()
+            for f in filters:
+                prediction+=peq_db(grid,f["frequency"],f["gain_db"],f["q"])
+            report["filters"][k]={"filters":filters,"before":float(np.sqrt(np.mean((measured-target)**2))),"after":float(np.sqrt(np.mean((prediction-target)**2)))}
+        report["diagnostics"].append("Channel filters are fronts-only predictions, not a combined 2.1 correction. Do not apply until sub-output routing is confirmed; verify all channels after any change.")
+    return report
