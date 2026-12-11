@@ -65,3 +65,21 @@ def test_interfaces(monkeypatch):
         '[{"ifname":"enp3s0","addr_info":[{"family":"inet","scope":"global","local":"192.168.1.140"}]},'
         '{"ifname":"lo","addr_info":[{"family":"inet","scope":"host","local":"127.0.0.1"}]}]')
     assert acoustic_dlna.interfaces()==[{"interface":"enp3s0","ip":"192.168.1.140"}]
+
+
+def test_noise_corrected_rms():
+    g=guidance(-69.4,-50,-74.3)
+    assert g["noise_corrected_rms_dbfs"] == pytest.approx(-71.1,abs=.1)
+    assert g["estimated_snr_db"] == pytest.approx(3.2,abs=.1)
+
+
+def test_matched_sweep_reference():
+    from acoustic_session import reference, sweep_wav, analyze_capture
+    x=reference("left",-18)
+    y=np.r_[np.zeros(RATE),x*.5,np.zeros(2*RATE)]
+    result=analyze_capture(np.column_stack((y,y)),"left",0,None,-18)
+    assert result["sweep_peak_dbfs"]==-18
+    assert np.median(np.asarray(result["points"])[20:-20,1]) == pytest.approx(-6.02,abs=.2)
+    with wave.open(io.BytesIO(sweep_wav("left",-18))) as w:
+        data=np.frombuffer(w.readframes(w.getnframes()),dtype="<i2").reshape(-1,2)
+    assert np.max(np.abs(data[:,0]))/32768 == pytest.approx(10**(-18/20),abs=.001)
