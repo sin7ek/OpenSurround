@@ -30,3 +30,23 @@ def test_rename_and_default(tmp_path):
         library.rename(run["id"], " ")
     with pytest.raises(ValueError):
         library.rename("../secret", "test")
+
+
+def test_protected_reference_and_trash(tmp_path):
+    library = MeasurementLibrary(tmp_path)
+    run = library.save({"kind":"combined","correlation":.8,"points":[[20,-5]]})
+    id = run["id"]
+    library.protect(id, True)
+    assert MeasurementLibrary(tmp_path).list()[0]["protected"] is True
+    with pytest.raises(ValueError):
+        library.trash(id)
+    assert library.read(id)["protected"] is True
+    library.protect(id, False)
+    library.trash(id)
+    assert library.list() == []
+    assert library.trashed()[0]["id"] == id
+    library.restore(id)
+    assert library.read(id)["points"] == run["points"]
+    assert library.trashed() == []
+    with pytest.raises(ValueError):
+        library.trash("../secret")
