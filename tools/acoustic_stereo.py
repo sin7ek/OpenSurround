@@ -217,7 +217,7 @@ def stereo_diagnostics(runs, low=25, high=300, lift=6, optimize=False):
     return report
 
 
-def spatial_analysis(runs, low=25, high=200, lift=6, optimize=False):
+def spatial_analysis(runs, low=25, high=200, lift=6, optimize=False, strategy='strict', mlp_id=None, mlp_weight=60, tolerance=0.5, profiles=None):
     """Equal-weight spatial energy average and conservative common-path cuts."""
     if not all(type(v) in (int,float) and np.isfinite(v) for v in (low,high,lift)) or not (20 <= low < high <= 300 and 0 <= lift <= 12):
         raise ValueError("Invalid spatial correction range")
@@ -263,25 +263,74 @@ def spatial_analysis(runs, low=25, high=200, lift=6, optimize=False):
     filters=[]
     delta=np.zeros_like(grid)
     before=np.sqrt(np.mean(residual**2,axis=1))
+    if strategy not in ("strict","balanced","hybrid","single"):
+        raise ValueError("Invalid spatial strategy")
+    if type(tolerance) not in (int,float) or not np.isfinite(tolerance) or not 0<=tolerance<=3:
+        raise ValueError("Tolerance must be 0–3 dB RMS")
+    weights=np.full(len(runs),1/len(runs))
+    if strategy in ("hybrid","single"):
+        if mlp_id not in [r["id"] for r in runs]:
+            raise ValueError("Select the actual central listening measurement")
+        if type(mlp_weight) not in (int,float) or not np.isfinite(mlp_weight) or not 0<=mlp_weight<=100:
+            raise ValueError("Invalid MLP weight")
+        w=1.0 if strategy=="single" else mlp_weight/100
+        weights[:]=(1-w)/(len(runs)-1)
+        weights[[r["id"] for r in runs].index(mlp_id)]=w
+    def scores(d):
+        return np.mean((residual+d)**2,axis=1)
+    def objective(d):
+        return float(weights@scores(d))
+    def allowed(d, previous):
+        if np.min(d)<-9-1e-8: return False
+        rms=np.sqrt(scores(d))
+        if strategy=="strict":
+            return bool(np.all(rms<=np.sqrt(scores(previous))+1e-9))
+        if strategy=="single": return True
+        return bool(np.all(rms<=before+tolerance+1e-9))
     if optimize:
         bank=[(float(c),q,g,peq_db(grid,c,g,q)) for c in np.geomspace(low,high,40) for q in (.7,1,1.4,2,3,4) for g in (-1,-2,-3,-4,-5,-6)]
         for _ in range(3):
-            current=np.mean((residual+delta)**2,axis=1)
             best=None
             for c,q,g,d in bank:
                 total=delta+d
-                if np.min(total)<-9: continue
-                scores=np.mean((residual+total)**2,axis=1)
-                # Every position must improve or remain unchanged at every iteration.
-                if np.any(scores>current+1e-9): continue
-                score=float(np.mean(scores))
-                if score<float(np.mean(current))-.025 and (best is None or score<best[0]):
+                if not allowed(total,delta): continue
+                score=objective(total)
+                if score<objective(delta)-.025 and (best is None or score<best[0]):
                     best=(score,c,q,g,total)
             if best is None: break
             _,c,q,g,delta=best
             filters.append(dict(frequency=c,q=q,gain_db=g))
+        # Bounded coordinate refinement, including removal of redundant bands.
+        for _ in range(2):
+            for i in range(len(filters)-1,-1,-1):
+                old=filters[i]
+                base=delta-peq_db(grid,old["frequency"],old["gain_db"],old["q"])
+                best=(objective(delta),old,delta)
+                candidates=[(old["frequency"],old["q"],0)]
+                candidates += [(float(c),float(q),float(g)) for c in np.clip(old["frequency"]*np.array([.92,.96,1,1.04,1.08]),low,high) for q in np.clip(old["q"]*np.array([.8,1,1.25]),.5,6) for g in np.clip(old["gain_db"]+np.array([-1,-.5,0,.5,1]),-6,-.5)]
+                for c,q,g in candidates:
+                    total=base+peq_db(grid,c,g,q)
+                    if allowed(total,delta) and objective(total)<best[0]-1e-5:
+                        best=(objective(total),dict(frequency=c,q=q,gain_db=g),total)
+                _,new,delta=best
+                if new["gain_db"]==0: filters.pop(i)
+                else: filters[i]=new
+    simulations=[]
+    if profiles is not None:
+        if not isinstance(profiles,list) or len(profiles)>8:
+            raise ValueError("At most eight profiles")
+        for profile in profiles:
+            if not isinstance(profile,dict) or not isinstance(profile.get("name"),str) or not 1<=len(profile["name"])<=100 or not isinstance(profile.get("filters"),list) or len(profile["filters"])>10:
+                raise ValueError("Invalid profile")
+            d=np.zeros_like(grid)
+            for f in profile["filters"]:
+                if not isinstance(f,dict) or any(type(f.get(k)) not in (float,int) or not np.isfinite(f[k]) for k in ("frequency","q","gain_db")) or not (20<=f["frequency"]<=300 and .1<=f["q"]<=20 and -12<=f["gain_db"]<=0):
+                    raise ValueError("Simulator supports cut-only filters, 20–300 Hz, Q 0.1–20, gain -12–0 dB")
+                d+=peq_db(grid,f["frequency"],f["gain_db"],f["q"])
+            rms=np.sqrt(scores(d))
+            simulations.append(dict(name=profile["name"],weighted=float(np.sqrt(weights@scores(d))),pooled=float(np.sqrt(np.mean(scores(d)))),positions=rms.tolist(),curve=(avg+d).tolist()))
     after=np.sqrt(np.mean((residual+delta)**2,axis=1))
-    return dict(count=len(runs),low=low,high=high,lift=lift,anchor=anchor,
+    return dict(count=len(runs),low=low,high=high,lift=lift,anchor=anchor,strategy=strategy,weights=weights.tolist(),tolerance=tolerance,weighted_before=float(np.sqrt(weights@(before**2))),weighted_after=float(np.sqrt(weights@(after**2))),simulations=simulations,
         points=np.column_stack((grid,avg,minimum,maximum,avg+delta,spread)).tolist(),
         persistent_peaks=regions(minimum>=3,minimum),
         persistent_dips=regions(maximum<=-3,maximum),
