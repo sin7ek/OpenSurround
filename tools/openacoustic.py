@@ -89,7 +89,7 @@ def main():
                 return
             try:
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= (150000 if self.path == "/api/acoustic/import" else 1024):
+                if not 0 < size <= (150000 if self.path == "/api/acoustic/import" else 8192):
                     raise ValueError("Invalid request length")
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
@@ -113,6 +113,11 @@ def main():
                         else:
                             acoustic.library.restore(data.get("id"))
                     self.reply_json({"accepted":True})
+                    return
+                if self.path == "/api/acoustic/metadata":
+                    with dlna_lock:
+                        result = acoustic.library.set_metadata(data.get("id"), data.get("metadata"))
+                    self.reply_json(result)
                     return
                 if self.path == "/api/acoustic/protect":
                     with dlna_lock:
@@ -203,7 +208,7 @@ def main():
                                     sweep_peak = -30
                                 playback = Playback(ip,device,data.get("kind"),peak_dbfs=sweep_peak)
                         acoustic.start_sweep(data.get("kind"), data.get("channel"),
-                                             data.get("orientation"), data.get("volume_ack"), data.get("label",""),playback)
+                                             data.get("orientation"), data.get("volume_ack"), data.get("label",""),playback,data.get("metadata"))
                         if key and data.get("reuse_level") is True:
                             level_pass["used"] = True
                         else:
