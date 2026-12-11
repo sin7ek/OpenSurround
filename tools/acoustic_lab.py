@@ -98,6 +98,8 @@ class AcousticLab:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        from acoustic_library import MeasurementLibrary
+        self.library = MeasurementLibrary(self.directory / 'stereo-runs')
         self.lock = threading.RLock()
         self.active = False
         self.result = None
@@ -156,9 +158,11 @@ class AcousticLab:
             self.meter_time = None
             threading.Thread(target=self.capture,args=(devices[0]["device"],seconds,sweep_request),daemon=True).start()
 
-    def start_sweep(self, kind, channel, orientation, volume_ack):
+    def start_sweep(self, kind, channel, orientation, volume_ack, label=''):
         from acoustic_session import reference
         reference(kind)
+        if not isinstance(label, str) or len(label) > 120:
+            raise ValueError('Invalid measurement label')
         if type(channel) is not int or channel not in (0, 1):
             raise ValueError("Select microphone hardware channel")
         if type(orientation) is not int or orientation not in (0, 90):
@@ -169,7 +173,7 @@ class AcousticLab:
             profile = next((p for p in self.profiles() if p["orientation"] == orientation), None)
             if profile is None:
                 raise ValueError("Import the selected microphone calibration first")
-            self.start(20, (kind, channel, profile))
+            self.start(20, (kind, channel, profile, label))
 
     def capture(self, device, seconds, sweep_request=None):
         # Fixed native format. No browser-controlled command or output path.
@@ -208,8 +212,9 @@ class AcousticLab:
                       "units":"dBFS (not calibrated SPL)"}
             if sweep_request:
                 from acoustic_session import analyze_capture
-                kind, channel, profile = sweep_request
-                result["response"] = analyze_capture(samples, kind, channel, profile)
+                kind, channel, profile, label = sweep_request
+                response = analyze_capture(samples, kind, channel, profile)
+                result["response"] = self.library.save(response, label)
         except Exception as exc:
             result = {"state":"failed","error":str(exc),"finished":time.time()}
         finally:
