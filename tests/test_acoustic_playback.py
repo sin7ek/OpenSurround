@@ -11,7 +11,9 @@ from acoustic_dlna import endpoint, parse_description
 
 def test_guidance():
     assert guidance(-35,-20,-75)["state"]=="ready"
-    assert guidance(-65,-50,-85)["state"]=="raise_or_reduce_noise"
+    assert guidance(-65,-50,-85)["state"]=="acceptable"
+    assert guidance(-65,-50,-75)["state"]=="raise_or_reduce_noise"
+    assert guidance(-65,-50,-95)["state"]=="ready"
     assert guidance(-12,-2,-70)["state"]=="lower"
     assert guidance(-35,-20,-45)["state"]=="raise_or_reduce_noise"
     assert guidance(-52.1,-40,-71)["state"]=="acceptable"
