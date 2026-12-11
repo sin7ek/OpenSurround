@@ -16,3 +16,17 @@ def test_persistence(tmp_path):
         reopened.read("../secret")
     with pytest.raises(ValueError):
         reopened.save({}, "x"*121)
+
+
+def test_rename_and_default(tmp_path):
+    library = MeasurementLibrary(tmp_path)
+    run = library.save({"kind":"combined","correlation":.8,"points":[[20,-5]]})
+    assert run["label"].endswith(" | combined")
+    renamed = library.rename(run["id"], "Corrected label")
+    assert renamed == dict(run, label="Corrected label")
+    assert MeasurementLibrary(tmp_path).read(run["id"]) == renamed
+    assert len(library.list()) == 1
+    with pytest.raises(ValueError):
+        library.rename(run["id"], " ")
+    with pytest.raises(ValueError):
+        library.rename("../secret", "test")
