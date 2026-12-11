@@ -98,3 +98,59 @@ def recommend_cuts(frequency, measured, target, centers, qs, max_filters=3,
         filters.append(dict(frequency=float(c), q=float(q), gain_db=float(gain)))
         residual += delta
     return filters
+
+
+def analyze_candidates(runs, reference_id, low, high, lift, optimize=False):
+    """Rank comparable full-system runs against a relative target; never write DSP."""
+    if not all(type(v) in (int,float) and np.isfinite(v) for v in (low,high,lift)) or not (20 <= low < high <= 300 and 0 <= lift <= 12):
+        raise ValueError("Invalid correction range or bass lift")
+    ref = next((r for r in runs if r["id"] == reference_id), None)
+    if ref is None or ref.get("kind") != "combined":
+        raise ValueError("Select a combined measurement as reference")
+    grid = np.geomspace(low, high, 160)
+    anchor_grid = np.geomspace(500, 8000, 100)
+    def curve(r):
+        if any(r.get(k)!=ref.get(k) for k in ("kind","mic_channel","calibration","sweep_peak_dbfs")):
+            raise ValueError("Selected measurements have incompatible capture settings")
+        p = np.asarray(r["points"],dtype=float)
+        if p.ndim!=2 or p.shape[1]!=2 or not np.isfinite(p).all() or np.any(p[:,0]<=0) or np.any(np.diff(p[:,0])<=0) or p[0,0]>low or p[-1,0]<8000:
+            raise ValueError("Measurement does not cover required frequency range; raise lower bound")
+        return np.interp(np.log(grid),np.log(p[:,0]),p[:,1]), np.interp(np.log(anchor_grid),np.log(p[:,0]),p[:,1])
+    _, ref_anchor=curve(ref)
+    anchor=float(np.median(ref_anchor))
+    target=anchor+lift*np.clip(np.log2(200/grid)/3,0,1)
+    ranking=[]
+    ref_residual=None
+    for r in runs:
+        measured, mid=curve(r)
+        offset=float(np.median(mid-ref_anchor))
+        residual=measured-offset-target
+        ranking.append(dict(id=r["id"],label=r.get("label") or r["id"],rms=float(np.sqrt(np.mean(residual**2))),excess=float(np.max(residual)),deficit=float(np.min(residual)),offset=offset))
+        if r["id"]==reference_id:
+            ref_residual=residual
+    report=dict(reference=reference_id,low=low,high=high,lift=lift,ranking=sorted(ranking,key=lambda r:r["rms"]),qualification="Relative magnitude only. Manually confirm identical microphone position, routing and EQ within candidate series.")
+    if optimize:
+        # Fit only within the selected band, with bounded total attenuation.
+        residual=ref_residual.copy()
+        filters=[]
+        centers=np.geomspace(low,high,32)
+        bank=[(float(c),q,peq_db(grid,c,-1,q)) for c in centers for q in (0.7,1,1.4,2,3,4)]
+        total=np.zeros_like(grid)
+        for _ in range(3):
+            baseline=float(np.mean(residual**2))
+            best=None
+            for c,q,_ in bank:
+                for gain in (-1,-2,-3,-4,-5,-6):
+                    delta=peq_db(grid,c,gain,q)
+                    if np.min(total+delta)<-9:
+                        continue
+                    score=float(np.mean((residual+delta)**2))
+                    if score<baseline-.05 and (best is None or score<best[0]):
+                        best=(score,c,q,gain,delta)
+            if best is None: break
+            _,c,q,gain,delta=best
+            filters.append(dict(frequency=c,q=q,gain_db=gain))
+            residual+=delta
+            total+=delta
+        report.update(filters=filters,before=float(np.sqrt(np.mean(ref_residual**2))),after=float(np.sqrt(np.mean(residual**2))),prediction=np.column_stack((grid,ref_residual,residual)).tolist())
+    return report
