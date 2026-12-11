@@ -159,7 +159,9 @@ class AcousticLab:
             self.meter_time = None
             threading.Thread(target=self.capture,args=(devices[0]["device"],seconds,sweep_request,playback,level_channel),daemon=True).start()
 
-    def start_sweep(self, kind, channel, orientation, volume_ack, label='', playback=None):
+    def start_sweep(self, kind, channel, orientation, volume_ack, label='', playback=None, metadata=None):
+        from acoustic_library import validate_metadata
+        metadata = validate_metadata(metadata)
         from acoustic_session import reference
         reference(kind)
         if not isinstance(label, str) or len(label) > 120:
@@ -174,7 +176,7 @@ class AcousticLab:
             profile = next((p for p in self.profiles() if p["orientation"] == orientation), None)
             if profile is None:
                 raise ValueError("Import the selected microphone calibration first")
-            self.start(20, (kind, channel, profile, label), playback)
+            self.start(20, (kind, channel, profile, label, metadata), playback)
 
     def capture(self, device, seconds, sweep_request=None, playback=None, level_channel=None):
         playback_thread = None
@@ -243,11 +245,11 @@ class AcousticLab:
                     result["level"]["signal"] = playback.signal_stats
             if sweep_request:
                 from acoustic_session import analyze_capture
-                kind, channel, profile, label = sweep_request
+                kind, channel, profile, label, metadata = sweep_request
                 response = analyze_capture(samples, kind, channel, profile, playback.peak_dbfs if playback else -30)
                 if playback:
                     response["signal"] = playback.signal_stats
-                result["response"] = self.library.save(response, label)
+                result["response"] = self.library.save(response, label, metadata)
         except Exception as exc:
             result = {"state":"failed","error":str(exc),"finished":time.time()}
         finally:
