@@ -46,7 +46,7 @@ def guidance(rms, peak, background, clipped=0):
     corrected = background + snr
     if clipped or peak > -6 or rms > -18:
         state = "lower"
-    elif rms < -55 or snr < 15:
+    elif snr < 15:
         state = "raise_or_reduce_noise"
     elif snr < 25:
         state = "acceptable"
