@@ -5,14 +5,16 @@ import numpy as np
 from acoustic_stereo import RATE, sweep, transfer
 
 
-def reference(kind):
+def reference(kind, peak_dbfs=-30):
+    if peak_dbfs not in (-30,-24,-21,-18,-15,-12):
+        raise ValueError('Invalid sweep peak')
     if kind not in ("left", "right", "sub", "combined"):
         raise ValueError("Unknown measurement type")
-    return sweep(seconds=5, stop=300 if kind == "sub" else 20000)
+    return sweep(seconds=5, stop=300 if kind == "sub" else 20000, level_dbfs=-30) * 10**((peak_dbfs+30)/20)
 
 
-def sweep_wav(kind):
-    x = reference(kind)
+def sweep_wav(kind, peak_dbfs=-30):
+    x = reference(kind, peak_dbfs)
     stereo = np.column_stack((x, x))
     if kind == "left":
         stereo[:, 1] = 0
@@ -26,9 +28,9 @@ def sweep_wav(kind):
     return stream.getvalue()
 
 
-def analyze_capture(samples, kind, channel, profile):
+def analyze_capture(samples, kind, channel, profile, peak_dbfs=-30):
     """Provisional magnitude only; reject absent, incomplete or ambiguous sweeps."""
-    x = reference(kind)
+    x = reference(kind, peak_dbfs)
     y = np.asarray(samples[:, channel], dtype=float)
     if np.max(np.abs(y)) >= .999999:
         raise ValueError("Recording clipped")
@@ -61,6 +63,6 @@ def analyze_capture(samples, kind, channel, profile):
         if len(v):
             points.append([float(np.sqrt(lo*hi)), float(10*np.log10(np.mean(10**(v/10))))])
     return {"kind":kind, "mic_channel":channel, "calibration":profile["orientation"] if profile else None,
-            "correlation":confidence, "estimated_snr_db":snr, "points":points,
+            "sweep_peak_dbfs":peak_dbfs, "correlation":confidence, "estimated_snr_db":snr, "points":points,
             "units":"relative transfer dB, not SPL",
             "qualification":"experimental magnitude; clock mismatch and repeatability not validated"}
