@@ -47,3 +47,22 @@ def test_candidate_analysis():
         analyze_candidates([a,dict(b,kind="sub")],"a",30,200,0)
     with pytest.raises(ValueError):
         analyze_candidates([a,b],"a",200,30,0)
+
+
+def test_stereo_diagnostics():
+    from acoustic_stereo import stereo_diagnostics
+    f=np.geomspace(20,20000,240)
+    def run(kind, db):
+        return dict(id=kind,kind=kind,mic_channel=0,calibration=90,
+                    sweep_peak_dbfs=-18,points=np.column_stack((f,np.full_like(f,db))).tolist())
+    l,r,c=run("left",-30),run("right",-32),run("combined",-35)
+    result=stereo_diagnostics([l,r,c],25,200,6)
+    assert abs(result["balance_db"]-2)<1e-8
+    assert abs(result["combined_below_stronger"]["db"]+5)<1e-8
+    import pytest
+    with pytest.raises(ValueError):
+        stereo_diagnostics([l,dict(r,sweep_peak_dbfs=-24)])
+    with pytest.raises(ValueError):
+        stereo_diagnostics([l,r,dict(c,metadata={"eq":"on"})])
+    with pytest.raises(ValueError):
+        stereo_diagnostics([l,l,r])
