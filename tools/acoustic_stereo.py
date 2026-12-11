@@ -1,0 +1,100 @@
+"""Offline stereo/subwoofer measurement primitives; no device writes."""
+import numpy as np
+
+RATE = 48000
+
+
+def sweep(seconds=5, start=20, stop=20000, level_dbfs=-30):
+    """Return a faded logarithmic sweep, with conservative digital level."""
+    if not (1 <= seconds <= 15 and 10 <= start < stop < RATE / 2
+            and -60 <= level_dbfs <= -20):
+        raise ValueError("Invalid sweep settings")
+    t = np.arange(round(seconds * RATE)) / RATE
+    k = np.log(stop / start) / seconds
+    x = np.sin(2 * np.pi * start * np.expm1(k * t) / k)
+    n = min(RATE // 20, len(x) // 2)
+    fade = np.sin(np.linspace(0, np.pi / 2, n)) ** 2
+    x[:n] *= fade
+    x[-n:] *= fade[::-1]
+    return x * 10 ** (level_dbfs / 20)
+
+
+def transfer(reference, recording, calibration=None):
+    """Estimate relative magnitude, not absolute SPL or synchronized phase.
+
+    Inputs must be mono arrays on a common sample grid; recording must contain
+    the complete sweep and decay. Calibration points are additive dB corrections.
+    """
+    x, y = (np.asarray(v, dtype=float) for v in (reference, recording))
+    if (x.ndim != 1 or y.ndim != 1 or not 1 <= len(x) <= 15 * RATE
+            or not len(x) <= len(y) <= 30 * RATE
+            or not np.isfinite(x).all() or not np.isfinite(y).all()
+            or np.max(np.abs(x)) <= 1e-8 or np.max(np.abs(y)) >= .999999):
+        raise ValueError("Invalid, silent reference or clipped recording")
+    n = 1 << (len(x) + len(y) - 1).bit_length()
+    X, Y = np.fft.rfft(x, n), np.fft.rfft(y, n)
+    power = np.abs(X) ** 2
+    floor = np.max(power) * 1e-8
+    H = Y * X.conj() / (power + floor)
+    f = np.fft.rfftfreq(n, 1 / RATE)
+    mask = (f >= 20) & (f <= 20000) & (power > floor * 100)
+    db = 20 * np.log10(np.maximum(np.abs(H[mask]), 1e-12))
+    f = f[mask]
+    if calibration is not None:
+        p = np.asarray(calibration, dtype=float)
+        if (p.ndim != 2 or p.shape[1] != 2 or len(p) < 2
+                or not np.isfinite(p).all() or np.any(p[:, 0] <= 0)
+                or np.any(np.diff(p[:, 0]) <= 0)):
+            raise ValueError("Invalid calibration")
+        valid = (f >= p[0, 0]) & (f <= p[-1, 0])
+        f, db = f[valid], db[valid]
+        db += np.interp(np.log(f), np.log(p[:, 0]), p[:, 1])
+    return f, db
+
+
+def peq_db(frequency, center, gain, q, rate=RATE):
+    """RBJ peaking biquad magnitude, used for prediction only."""
+    f = np.asarray(frequency, dtype=float)
+    if not (0 < center < rate / 2 and q > 0 and abs(gain) <= 24):
+        raise ValueError("Invalid PEQ")
+    a = 10 ** (gain / 40)
+    w = 2 * np.pi * center / rate
+    alpha = np.sin(w) / (2 * q)
+    z = np.exp(-2j * np.pi * f / rate)
+    b = 1 + alpha*a - 2*np.cos(w)*z + (1-alpha*a)*z*z
+    d = 1 + alpha/a - 2*np.cos(w)*z + (1-alpha/a)*z*z
+    return 20*np.log10(np.maximum(np.abs(b/d), 1e-12))
+
+
+def recommend_cuts(frequency, measured, target, centers, qs, max_filters=3,
+                   max_cut=6, max_hz=300):
+    """Greedy cut-only fit on a log-frequency grid; no null boosting."""
+    f, m, t = (np.asarray(v, dtype=float) for v in (frequency, measured, target))
+    if (f.ndim != 1 or f.shape != m.shape or f.shape != t.shape or len(f)<3
+            or not all(np.isfinite(v).all() for v in (f,m,t))
+            or np.any(f<=0) or np.any(np.diff(f)<=0)
+            or not 0 <= max_filters <= 10 or not 0 < max_cut <= 12):
+        raise ValueError("Invalid optimizer input")
+    grid = np.geomspace(max(20, f[0]), min(max_hz, f[-1]), 256)
+    if grid[-1] <= grid[0]:
+        raise ValueError("No correction band")
+    residual = np.interp(np.log(grid), np.log(f), m-t)
+    filters = []
+    for _ in range(max_filters):
+        baseline = np.mean(residual**2)
+        best = None
+        for c in centers:
+            if not grid[0] <= c <= grid[-1]:
+                continue
+            for q in qs:
+                for gain in -np.arange(.5, max_cut+.001, .5):
+                    delta = peq_db(grid, c, gain, q)
+                    score = np.mean((residual+delta)**2)
+                    if score < baseline - .01 and (best is None or score < best[0]):
+                        best = (score, c, q, gain, delta)
+        if best is None:
+            break
+        _, c, q, gain, delta = best
+        filters.append(dict(frequency=float(c), q=float(q), gain_db=float(gain)))
+        residual += delta
+    return filters
