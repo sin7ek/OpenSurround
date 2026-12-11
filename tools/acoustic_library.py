@@ -18,7 +18,20 @@ class MeasurementLibrary:
             raise ValueError("Invalid measurement label")
         if len(list(self.directory.glob("*.json"))) >= 500:
             raise RuntimeError("Measurement library full (500 runs)")
+        label = label.strip() or time.strftime("%Y-%m-%d %H:%M:%S") + " | " + response.get("kind", "measurement")
         run = dict(response, id=uuid.uuid4().hex, created=time.time(), label=label)
+        self._write(run)
+        return run
+
+    def rename(self, run_id, label):
+        if not isinstance(label, str) or not label.strip() or len(label) > 120:
+            raise ValueError("Invalid measurement label")
+        run = self.read(run_id)
+        run["label"] = label.strip()
+        self._write(run)
+        return run
+
+    def _write(self, run):
         fd, tmp = tempfile.mkstemp(dir=self.directory)
         try:
             with os.fdopen(fd, "w") as f:
@@ -26,7 +39,6 @@ class MeasurementLibrary:
             os.replace(tmp, self.directory / (run["id"] + ".json"))
         finally:
             Path(tmp).unlink(missing_ok=True)
-        return run
 
     def read(self, run_id):
         if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
