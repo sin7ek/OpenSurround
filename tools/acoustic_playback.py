@@ -41,7 +41,9 @@ def noise_wav(kind, peak_dbfs=-24):
 
 def guidance(rms, peak, background, clipped=0):
     """Digital capture quality only; not calibrated SPL or a hearing safety check."""
-    snr = rms-background
+    total_ratio = 10**((rms-background)/10)
+    snr = float(10*np.log10(max(total_ratio-1, 1e-12)))
+    corrected = background + snr
     if clipped or peak > -6 or rms > -18:
         state = "lower"
     elif rms < -55 or snr < 15:
@@ -50,7 +52,7 @@ def guidance(rms, peak, background, clipped=0):
         state = "acceptable"
     else:
         state = "ready"
-    return {"state":state,"rms_dbfs":rms,"peak_dbfs":peak,"estimated_snr_db":snr,
+    return {"state":state,"rms_dbfs":rms,"noise_corrected_rms_dbfs":corrected,"peak_dbfs":peak,"estimated_snr_db":snr,
             "quality":("insufficient" if state in ("lower","raise_or_reduce_noise") else "acceptable" if snr<25 else "good" if snr<35 else "excellent"),
             "units":"dBFS; absolute SPL not validated"}
 
@@ -118,9 +120,12 @@ def evaluate_level(samples):
     peak=db(np.max(np.abs(x)))
     result=guidance(rms,peak,background,int(np.count_nonzero(np.abs(x)>=.999999)))
     result["background_dbfs"]=background
+    result["window_start_s"]=i+1
+    result["timeline_dbfs"]=[db(np.sqrt(p)) for p in powers]
     result["stability_db"]=float(max(db(np.sqrt(p)) for p in powers[i:i+3])-min(db(np.sqrt(p)) for p in powers[i:i+3]))
     if result["state"] in ("ready","acceptable") and result["stability_db"]>3:
         result["state"]="unstable"
+        result["quality"]="insufficient"
     return result
 
 
@@ -128,7 +133,11 @@ class Playback:
     def __init__(self, local_ip, device, kind, level=False, peak_dbfs=-24):
         self.local_ip=local_ip
         self.device=device
-        self.data=noise_wav(kind, peak_dbfs) if level else sweep_wav(kind)
+        self.peak_dbfs=peak_dbfs
+        self.data=noise_wav(kind, peak_dbfs) if level else sweep_wav(kind, peak_dbfs)
+        with wave.open(io.BytesIO(self.data)) as w:
+            x=np.frombuffer(w.readframes(w.getnframes()),dtype="<i2").reshape(-1,2).astype(float)/32768
+        self.signal_stats={"requested_peak_dbfs":peak_dbfs,"channels":[{"peak_dbfs":float(20*np.log10(max(np.max(np.abs(v)),1e-12))),"rms_dbfs":float(20*np.log10(max(np.sqrt(np.mean(v*v)),1e-12)))} for v in x.T]}
         self.offer=None
         self.lock=threading.Lock()
         self.closed=False
