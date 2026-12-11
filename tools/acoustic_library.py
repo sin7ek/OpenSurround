@@ -31,6 +31,14 @@ class MeasurementLibrary:
         self._write(run)
         return run
 
+    def protect(self, run_id, protected):
+        if type(protected) is not bool:
+            raise ValueError("Invalid protection flag")
+        run = self.read(run_id)
+        run["protected"] = protected
+        self._write(run)
+        return run
+
     def _write(self, run):
         fd, tmp = tempfile.mkstemp(dir=self.directory)
         try:
@@ -50,7 +58,7 @@ class MeasurementLibrary:
         for path in self.directory.glob("*.json"):
             try:
                 run = self.read(path.stem)
-                rows.append({k: run[k] for k in ("id","created","label","kind","correlation")})
+                rows.append({**{k: run[k] for k in ("id","created","label","kind","correlation")}, "protected": bool(run.get("protected", False))})
             except (OSError, ValueError, KeyError):
                 continue
         return sorted(rows, key=lambda x:x["created"], reverse=True)
@@ -63,7 +71,8 @@ class MeasurementLibrary:
         return directory / (run_id + ".json")
 
     def trash(self, run_id):
-        self.read(run_id)
+        if self.read(run_id).get("protected"):
+            raise ValueError("Protected measurement; unprotect first")
         destination = self._trash_path(run_id)
         if destination.exists():
             raise ValueError("Measurement already in trash")
@@ -86,7 +95,7 @@ class MeasurementLibrary:
         for path in directory.glob("*.json"):
             try:
                 run = json.loads(path.read_text())
-                rows.append({k: run[k] for k in ("id","created","label","kind","correlation")})
+                rows.append({**{k: run[k] for k in ("id","created","label","kind","correlation")}, "protected": bool(run.get("protected", False))})
             except (OSError, ValueError, KeyError):
                 continue
         return sorted(rows, key=lambda x:x["created"], reverse=True)
