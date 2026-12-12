@@ -9,6 +9,7 @@ import base64
 import os
 import json
 import subprocess
+import traceback
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from acoustic_lab import AcousticLab
@@ -237,6 +238,9 @@ def main():
                 self.reply_json({"error":"Unknown action"},404)
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 self.reply_json({"error":str(exc)},409)
+            except Exception as exc:
+                traceback.print_exc()
+                self.reply_json({"error":f"Backend error ({type(exc).__name__}): {exc}"},500)
 
         def do_GET(self):
             if not self.authorized():
