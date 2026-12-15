@@ -26,36 +26,49 @@ fn reference(total:u64)->String{
     format!("{:x}",h.finalize())
 }
 fn server(s:UdpSocket,seconds:u64,us:u64,lead:u64)->Result<(),Box<dyn std::error::Error>>{
-    let mut b=[0u8;2048];let end=Instant::now()+Duration::from_secs(90);
+    let mut b=[0u8;2048];let start=Instant::now();let end=start+Duration::from_secs(180);
+    let (mut requests,mut responses,mut offers,mut ready,mut invalid)=(0u64,0u64,0u64,0u64,0u64);
+    let mut last_status=Instant::now();
+    println!("{}",json!({"event":"listening","bind":s.local_addr()?.to_string(),"peer":s.peer_addr()?.to_string(),"negotiation_timeout_s":180,"duration_s":seconds,"packet_us":us,"lead_ms":lead}));
     let mut origin=None;let mut nonce=0;
     s.set_read_timeout(Some(Duration::from_millis(100)))?;
     loop{
-        if Instant::now()>=end{return Err("session negotiation timeout".into());}
+        if Instant::now()>=end{
+            println!("{}",json!({"event":"negotiation_timeout","clock_requests":requests,"clock_responses":responses,"session_offers":offers,"ready":ready,"invalid":invalid,"elapsed_ms":start.elapsed().as_millis(),"reason":if requests==0{"no_clock_requests"}else if offers==0{"no_session_request"}else{"no_ready_ack"}}));
+            return Err("session negotiation timeout".into());
+        }
+        if last_status.elapsed()>=Duration::from_secs(2){
+            println!("{}",json!({"event":"waiting","clock_requests":requests,"clock_responses":responses,"session_offers":offers,"ready":ready,"invalid":invalid,"elapsed_ms":start.elapsed().as_millis()}));
+            last_status=Instant::now();
+        }
         match s.recv(&mut b){
-            Ok(20) if &b[..4]==b"OSC1"=>{let t2=now()?;put(&mut b,20,t2);put(&mut b,28,now()?);s.send(&b[..36])?;},
+            Ok(20) if &b[..4]==b"OSC1"=>{let t2=now()?;requests+=1;let seq=get(&b,4);let t1=get(&b,12);put(&mut b,20,t2);let t3=now()?;put(&mut b,28,t3);s.send(&b[..36])?;responses+=1;println!("{}",json!({"event":"clock_exchange","seq":seq,"t1":t1,"t2":t2,"t3":t3,"clock_requests":requests,"clock_responses":responses}));},
             Ok(12) if &b[..4]==b"OSQ3"=>{
                 let token=get(&b,4);
                 if origin.is_none(){origin=Some(now()?+3_000_000_000);nonce=token;}
-                if token!=nonce{continue;}
+                if token!=nonce{invalid+=1;println!("{}",json!({"event":"nonce_mismatch"}));continue;}
                 b[..4].copy_from_slice(b"OSS3");put(&mut b,12,origin.unwrap());put(&mut b,20,seconds*RATE);
-                put(&mut b,28,us);put(&mut b,36,lead);put(&mut b,44,1);s.send(&b[..52])?;
+                put(&mut b,28,us);put(&mut b,36,lead);put(&mut b,44,1);s.send(&b[..52])?;offers+=1;println!("{}",json!({"event":"session_offer","session_offers":offers,"clock_requests":requests,"clock_responses":responses}));
             },
             Ok(12) if &b[..4]==b"OSA3" && origin.is_some() && get(&b,4)==nonce=>{
+                ready+=1;println!("{}",json!({"event":"ready_ack","ready":ready}));
                 if now()?+100_000_000>=origin.unwrap(){return Err("ready acknowledgement too late".into());}
                 break;
             },
-            Ok(_)=>{},
+            Ok(_)=>{invalid+=1;},
             Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
-            Err(e)=>return Err(e.into())
+            Err(e)=>{println!("{}",json!({"event":"socket_error","error":e.to_string(),"clock_requests":requests,"clock_responses":responses}));return Err(e.into());}
         }
     }
+    println!("{}",json!({"event":"streaming","clock_requests":requests,"clock_responses":responses,"session_offers":offers,"ready":ready}));
     let origin=origin.unwrap();let step=(RATE*us/1_000_000) as usize;
     let timeline=Timeline::new(origin,0);let mut p=vec![0;12+step*4];let mut max=0;
     for f in (0..seconds*RATE).step_by(step){
         let due=timeline.deadline_ns(f+step as u64).ok_or("deadline overflow")?;
         wait(due)?;packet(&mut p,f,step);s.send(&p)?;max=max.max(now()?.saturating_sub(due));
+        if f>0 && f%RATE==0 {println!("{}",json!({"event":"stream_progress","sent_packets":f/step as u64+1,"total_packets":seconds*RATE/step as u64}));}
     }
-    println!("{}",json!({"mode":"send","sent_packets":seconds*RATE/step as u64,"max_sender_slip_ms":max as f64/1e6,"master_origin_ns":origin}));
+    println!("{}",json!({"event":"complete","mode":"send","clock_requests":requests,"clock_responses":responses,"session_offers":offers,"ready":ready,"invalid":invalid,"sent_packets":seconds*RATE/step as u64,"max_sender_slip_ms":max as f64/1e6,"master_origin_ns":origin}));
     Ok(())
 }
 fn client(s:UdpSocket)->Result<(),Box<dyn std::error::Error>>{
