@@ -1,5 +1,4 @@
 """Explicit, local staging of signed Node releases from the fixed GitHub repository."""
-import hashlib
 import json
 import re
 import shutil
@@ -47,11 +46,12 @@ class NodeUpdates:
         self.release = None
         self.targets = set()
         self.requests = {}
+        self.reports = {}
 
     def status(self):
         with self.lock:
             return {**self.state, "serving":self.server is not None, "targets":sorted(self.targets),
-                    "requests":dict(self.requests)}
+                    "requests":dict(self.requests),"reports":dict(self.reports)}
 
     def start_fetch(self, channel):
         if channel not in CHANNELS:
@@ -110,6 +110,25 @@ class NodeUpdates:
             raw, apk = validate(self.release)
             manager = self
             class Handler(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    ip = self.client_address[0]
+                    if ip not in ips or self.path != "/status":
+                        self.send_error(404)
+                        return
+                    try:
+                        size = int(self.headers.get("Content-Length","0"))
+                        if not 0 < size <= 16384:
+                            raise ValueError("Invalid status size")
+                        report = json.loads(self.rfile.read(size))
+                        if not isinstance(report,dict) or report.get("package") != "com.sendspinlite.ows" or type(report.get("versionCode")) is not int:
+                            raise ValueError("Invalid report")
+                        with manager.lock:
+                            manager.reports[ip] = {"versionCode":report["versionCode"],"version":str(report.get("version",""))[:80],"status":str(report.get("status",""))[:300],"owner":report.get("owner") is True}
+                        self.send_response(204)
+                        self.end_headers()
+                    except (ValueError,TypeError):
+                        self.send_error(400)
+
                 def do_GET(self):
                     ip = self.client_address[0]
                     if ip not in ips:
