@@ -21,3 +21,8 @@ Run 47314882088; artifact 15830132903; head df0d61c6bd5cc4c0803752a1bfbf9f67e69e
 
 ## Operating rules
 Read this file and ROADMAP.md at start of each session. Verify actual branch/commit and relevant source files before editing. Record tests as not run / pass / fail with evidence, distinguish synthetic from physical. Never claim background work or hardware testing without evidence. Preserve measurements, credentials and pairing state locally; no secrets or private LAN configuration in public git. Update status after each milestone. No implicit merges or destructive changes.
+
+## Native Android signing blocker — 2026-12-15
+- Original APK SHA-256 verified locally against artifact manifest: b49af40dc9b04785020d48a71f8ec6eda6dcc15c6c5f56261186ba73b991b233.
+- Physical device Android 11/API 30, installed package com.sendspinlite.ows version 1.7-ows.3 (19), active non-test Device Owner. Debug APK update failed with INSTALL_FAILED_UPDATE_INCOMPATIBLE; uninstall blocked by device policy. Preserve existing app and ownership.
+- Manual pinned-artifact re-sign workflow added on Android main at f8d22a957e457ae5d7e2b9bb56bfa8e2178381e9 (.github/workflows/opensurround-sign-existing.yml), reusing ows-release environment. Workflow execution, certificate match and installation pending. No native recompilation or branch merge. Future native signing automation and package rename/ownership migration remain separate pending tasks.
