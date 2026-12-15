@@ -19,20 +19,28 @@ pub fn receive_session(s:UdpSocket, cancelled:impl Fn()->bool, mut pcm:impl FnMu
     let check=||if cancelled(){Err("cancelled")}else{Ok(())};
     check()?;
     let mut b=[0u8;2048];let mut est=Estimator::default();s.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let mut observations=Vec::new(); let mut responses=0; let mut valid=0; let mut timeouts=0; let mut accepted=0;
     for seq in 0..32u64{
         check()?;
         let t1=now()?;b[..4].copy_from_slice(b"OSC1");put(&mut b,4,seq);put(&mut b,12,t1);s.send(&b[..20])?;
         match s.recv(&mut b){
             Ok(36) if &b[..4]==b"OSC1"&&get(&b,4)==seq&&get(&b,12)==t1=>{
-                est.observe(Exchange{local_send_ns:t1,master_receive_ns:get(&b,20),master_send_ns:get(&b,28),local_receive_ns:now()?});
+                responses+=1; valid+=1;
+                let e=Exchange{local_send_ns:t1,master_receive_ns:get(&b,20),master_send_ns:get(&b,28),local_receive_ns:now()?};
+                let ok=est.observe(e); if ok {accepted+=1;}
+                observations.push(json!({"seq":seq,"t1":e.local_send_ns,"t2":e.master_receive_ns,"t3":e.master_send_ns,"t4":e.local_receive_ns,"accepted":ok,"rtt_ns":e.observation().map(|o|o.rtt_ns),"offset_ns":e.observation().map(|o|o.local_minus_master_ns)}));
             },
-            Ok(_)=>{},
-            Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
+            Ok(_)=>{responses+=1;},
+            Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{timeouts+=1;},
             Err(e)=>return Err(e.into())
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let mapping=est.estimate().ok_or("clock estimation failed")?;
+    let mut rtts:Vec<u64>=observations.iter().filter(|v|v["accepted"].as_bool()==Some(true)).filter_map(|v|v["rtt_ns"].as_u64()).collect();
+    rtts.sort_unstable();
+    let selected=rtts.first().map(|m|rtts.iter().filter(|r|**r<=m.saturating_add(2_000_000)).count()).unwrap_or(0);
+    let diagnostics=json!({"requests_sent":32,"responses_received":responses,"responses_valid":valid,"timeouts_or_interruptions":timeouts,"samples_accepted":accepted,"samples_selected":selected,"min_rtt_ns":rtts.first(),"median_rtt_ns":rtts.get(rtts.len()/2),"max_rtt_ns":rtts.last(),"observations":observations});
+    let mapping=match est.estimate(){Some(m)=>m,None=>return Ok(json!({"qualified":false,"stage":"clock_estimation","error":"clock estimation failed","failure_reason":if selected<4 {"insufficient_low_rtt_samples"} else {"regression_or_offset_rejected"},"clock_diagnostics":diagnostics}))};
     let nonce=now()?;let mut session=None;
     for _ in 0..5{
         check()?;
@@ -83,5 +91,5 @@ pub fn receive_session(s:UdpSocket, cancelled:impl Fn()->bool, mut pcm:impl FnMu
     Ok(json!({"mode":"receive","qualified":qualified,"pcm_match":actual==expected,"sha256":actual,"expected_sha256":expected,
     "frames":rx.next_frame(),"played":stats.played,"concealed":stats.concealed,"invalid":stats.invalid,"overflow":stats.too_far,"late":stats.late+rx.deadline_rejected(),
     "max_playout_scheduler_slip_ms":max as f64/1e6,"mapping":{"offset_ns":mapping.offset_ns,"drift_ppm":mapping.drift_ppm,"samples":mapping.samples,"uncertainty_ns":mapping.estimated_uncertainty_ns},
-    "packet_us":cfg.packet_us,"lead_ms":cfg.lead_ms,"min_rtt_ns":mapping.min_rtt_ns,"scope":"frozen clock mapping; scheduled PCM callback; no verified DAC timing"}))
+    "clock_diagnostics":diagnostics,"packet_us":cfg.packet_us,"lead_ms":cfg.lead_ms,"min_rtt_ns":mapping.min_rtt_ns,"scope":"frozen clock mapping; scheduled PCM callback; no verified DAC timing"}))
 }
