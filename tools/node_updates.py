@@ -85,7 +85,9 @@ class NodeUpdates:
                 final = self.directory / tag
                 if not final.exists():
                     stage.rename(final)
-                validate(final)
+                cached_raw, _ = validate(final)
+            if cached_raw != raw:
+                raise ValueError('Published manifest differs from cached release')
             with self.lock:
                 self.release = final
                 self.state = {"phase":"ready","channel":channel,"tag":tag,"manifest":json.loads(raw)}
