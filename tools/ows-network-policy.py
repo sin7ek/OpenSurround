@@ -24,6 +24,9 @@ def load():
         raise ValueError("Invalid MAC registry")
     if type(d["internet"]) is not bool:
         raise ValueError("Invalid internet setting")
+    d.setdefault("native_rtp", False)
+    if type(d["native_rtp"]) is not bool:
+        raise ValueError("Invalid native RTP setting")
     return d
 
 def save(d):
@@ -43,6 +46,7 @@ def rules(d):
   iifname "wlp2s0" oifname != "enp3s0" counter drop
 """
 
+    native = 'iifname "wlp2s0" ip daddr 10.77.0.1 udp dport 5005 counter return' if d.get("native_rtp", False) else ""
     return f"""table inet {TABLE} {{
  set approved {{ type ether_addr; {elements} }}
  set discovery {{ type ifname; flags timeout; }}
@@ -56,6 +60,8 @@ def rules(d):
   iifname "wlp2s0" udp dport {{ 53, 67 }} return
   iifname "wlp2s0" tcp dport 53 return
   iifname "wlp2s0" ip daddr 10.77.0.1 tcp dport {{ 8927, 8938 }} return
+  ip daddr 10.77.0.1 udp dport 5005 iifname != "wlp2s0" counter drop
+  {native}
   iifname "wlp2s0" counter drop
  }}
  chain forward {{
@@ -104,7 +110,7 @@ def execute(action):
         nft("add", "element", "inet", TABLE, "discovery", "{", "wlp2s0", "timeout", "120s", "}")
     elif action == "close":
         nft("flush", "set", "inet", TABLE, "discovery")
-    elif action in ("approve", "revoke", "internet-on", "internet-off"):
+    elif action in ("approve", "revoke", "internet-on", "internet-off", "native-on", "native-off"):
         d = load()
         if action in ("approve", "revoke"):
             mac = sys.stdin.readline(64).strip().lower()
@@ -116,6 +122,8 @@ def execute(action):
                     raise ValueError("Registry supports at most 64 MAC addresses")
             else:
                 d["macs"] = [m for m in d["macs"] if m != mac]
+        elif action in ("native-on", "native-off"):
+            d["native_rtp"] = action == "native-on"
         else:
             d["internet"] = action == "internet-on"
         apply(d)
