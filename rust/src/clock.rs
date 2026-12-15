@@ -45,11 +45,11 @@ impl Mapping {
 /// Fixed-size rolling observations; select low-RTT samples for regression.
 /// Re-estimation is control-plane work, not an audio callback.
 pub struct Estimator {
-    samples:[Option<Observation>;64],
+    samples:[Option<Observation>;128],
     next:usize,
 }
 impl Default for Estimator {
-    fn default()->Self {Self{samples:[None;64],next:0}}
+    fn default()->Self {Self{samples:[None;128],next:0}}
 }
 impl Estimator {
     pub fn observe(&mut self,exchange:Exchange)->bool{
@@ -58,6 +58,10 @@ impl Estimator {
         self.samples[self.next]=Some(o);
         self.next=(self.next+1)%self.samples.len();
         true
+    }
+    pub fn selected_count(&self)->usize{
+        let Some(min)=self.samples.iter().flatten().map(|o|o.rtt_ns).min() else{return 0;};
+        self.samples.iter().flatten().filter(|o|o.rtt_ns<=min.saturating_add(2_000_000)).count()
     }
     pub fn estimate(&self)->Option<Mapping>{
         let min=self.samples.iter().flatten().map(|o|o.rtt_ns).min()?;
@@ -107,6 +111,24 @@ mod tests{
         assert!((m.drift_ppm-50.0).abs()<0.01);
         assert_eq!(m.samples,20);
         assert!((m.local_ns(31_000_000_000).unwrap() as i64-33_001_050_000).abs()<10);
+    }
+    #[test] fn adaptive_window_preserves_early_minimum(){
+        let mut e=Estimator::default();
+        for i in 0..128u64 {
+            let rtt=if [0,40,80,120].contains(&i){2_000_000}else{20_000_000};
+            e.observe(exchange(10_000_000_000+i*250_000_000,2_000_000_000,rtt));
+            if i<120 {assert!(e.estimate().is_none());}
+        }
+        assert_eq!(e.selected_count(),4);
+        assert_eq!(e.estimate().unwrap().samples,4);
+    }
+    #[test] fn adaptive_window_does_not_relax_rtt_filter(){
+        let mut e=Estimator::default();
+        for i in 0..128u64 {
+            e.observe(exchange(10_000_000_000+i*250_000_000,2_000_000_000,if i==0{2_000_000}else{20_000_000}));
+        }
+        assert_eq!(e.selected_count(),1);
+        assert!(e.estimate().is_none());
     }
     #[test] fn invalid_and_insufficient(){
         let mut e=Estimator::default();

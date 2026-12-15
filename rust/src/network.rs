@@ -21,7 +21,11 @@ pub fn receive_session(s:UdpSocket, cancelled:impl Fn()->bool, mut pcm:impl FnMu
     let mut b=[0u8;2048];let mut est=Estimator::default();s.set_read_timeout(Some(Duration::from_millis(100)))?;
     let mut observations=Vec::new(); let mut responses=0; let mut valid=0; let mut timeouts=0; let mut accepted=0;
     let mut sent=0;let mut failure=None;let mut failure_stage="";
-    for seq in 0..32u64{
+    const MIN_PROBES:u64=32;
+    const MAX_PROBES:u64=128;
+    let mut checkpoints=Vec::new();
+    let started=std::time::Instant::now();
+    for seq in 0..MAX_PROBES{
         check()?;
         let t1=now()?;b[..4].copy_from_slice(b"OSC1");put(&mut b,4,seq);put(&mut b,12,t1);match s.send(&b[..20]) {
             Ok(20)=>sent+=1,
@@ -39,12 +43,18 @@ pub fn receive_session(s:UdpSocket, cancelled:impl Fn()->bool, mut pcm:impl FnMu
             Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{timeouts+=1;},
             Err(e)=>{failure=Some(e.to_string());failure_stage="clock_receive";break;}
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if (seq+1)>=MIN_PROBES && (seq+1)%16==0 {
+            let candidate=est.estimate();
+            checkpoints.push(json!({"probes":seq+1,"selected":est.selected_count(),"mapping_available":candidate.is_some()}));
+            if candidate.is_some(){break;}
+        }
+        // Vary spacing to avoid repeatedly sampling the same Wi-Fi beacon phase.
+        std::thread::sleep(Duration::from_millis(200+(seq*37)%101));
     }
     let mut rtts:Vec<u64>=observations.iter().filter(|v|v["accepted"].as_bool()==Some(true)).filter_map(|v|v["rtt_ns"].as_u64()).collect();
     rtts.sort_unstable();
     let selected=rtts.first().map(|m|rtts.iter().filter(|r|**r<=m.saturating_add(2_000_000)).count()).unwrap_or(0);
-    let diagnostics=json!({"requests_sent":sent,"responses_received":responses,"responses_valid":valid,"timeouts_or_interruptions":timeouts,"samples_accepted":accepted,"samples_selected":selected,"min_rtt_ns":rtts.first(),"median_rtt_ns":rtts.get(rtts.len()/2),"max_rtt_ns":rtts.last(),"observations":observations});
+    let diagnostics=json!({"min_probes":MIN_PROBES,"max_probes":MAX_PROBES,"elapsed_ms":started.elapsed().as_millis(),"checkpoints":checkpoints,"requests_sent":sent,"responses_received":responses,"responses_valid":valid,"timeouts_or_interruptions":timeouts,"samples_accepted":accepted,"samples_selected":selected,"min_rtt_ns":rtts.first(),"median_rtt_ns":rtts.get(rtts.len()/2),"max_rtt_ns":rtts.last(),"observations":observations});
     if let Some(error)=failure{return Ok(json!({"qualified":false,"stage":failure_stage,"error":error,"clock_diagnostics":diagnostics}));}
     let mapping=match est.estimate(){Some(m)=>m,None=>return Ok(json!({"qualified":false,"stage":"clock_estimation","error":"clock estimation failed","failure_reason":if selected<4 {"insufficient_low_rtt_samples"} else {"regression_or_offset_rejected"},"clock_diagnostics":diagnostics}))};
     let nonce=now()?;let mut session=None;
