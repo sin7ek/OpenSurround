@@ -15,6 +15,8 @@ MAX_APK = 150 * 1024 * 1024
 def validate(directory):
     manifest = directory / MANIFEST
     apk = directory / APK
+    if not apk.is_file():
+        apk = directory / "OpenSurround-Node-native-signed.apk"
     if manifest.stat().st_size > 65536 or apk.stat().st_size > MAX_APK:
         raise ValueError("Release exceeds size limits")
     raw = manifest.read_bytes()
