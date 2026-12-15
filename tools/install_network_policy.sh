@@ -35,7 +35,7 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
 # Fixed commands only; no permission to edit executable, firewall, or sudo configuration.
-printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/ows-network-policy status, /usr/local/sbin/ows-network-policy discover, /usr/local/sbin/ows-network-policy close, /usr/local/sbin/ows-network-policy approve, /usr/local/sbin/ows-network-policy revoke, /usr/local/sbin/ows-network-policy internet-on, /usr/local/sbin/ows-network-policy internet-off\n' "$user" > "$tmp/sudoers"
+printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/ows-network-policy status, /usr/local/sbin/ows-network-policy discover, /usr/local/sbin/ows-network-policy close, /usr/local/sbin/ows-network-policy approve, /usr/local/sbin/ows-network-policy revoke, /usr/local/sbin/ows-network-policy internet-on, /usr/local/sbin/ows-network-policy internet-off, /usr/local/sbin/ows-network-policy native-on, /usr/local/sbin/ows-network-policy native-off\n' "$user" > "$tmp/sudoers"
 sudo visudo -cf "$tmp/sudoers"
 if ! sudo test -f /etc/opensurround/network.json; then
     if [[ $# -lt 1 || $# -gt 64 ]]; then
