@@ -32,3 +32,12 @@ def test_explicit_ids_enable_restriction(tmp_path):
     p.write_text('[server]\nstrict_client_ids = true\n[endpoints.front]\nmatch_name = "front"\nsource_channels = [0,1]\n')
     with pytest.raises(ValueError):
         load_config(p)
+
+
+def test_native_rtp_is_opt_in_and_after_mac_filter():
+    state = {"macs": [], "internet": False}
+    allow = 'iifname "wlp2s0" ip daddr 10.77.0.1 udp dport 5005 counter return'
+    assert allow not in policy.rules(state)
+    rules = policy.rules({**state, "native_rtp": True})
+    assert rules.index('ether saddr != @approved counter drop') < rules.index(allow)
+    assert 'udp dport 5005 iifname != "wlp2s0" counter drop' in rules
