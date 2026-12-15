@@ -20,9 +20,14 @@ pub fn receive_session(s:UdpSocket, cancelled:impl Fn()->bool, mut pcm:impl FnMu
     check()?;
     let mut b=[0u8;2048];let mut est=Estimator::default();s.set_read_timeout(Some(Duration::from_millis(100)))?;
     let mut observations=Vec::new(); let mut responses=0; let mut valid=0; let mut timeouts=0; let mut accepted=0;
+    let mut sent=0;let mut failure=None;let mut failure_stage="";
     for seq in 0..32u64{
         check()?;
-        let t1=now()?;b[..4].copy_from_slice(b"OSC1");put(&mut b,4,seq);put(&mut b,12,t1);s.send(&b[..20])?;
+        let t1=now()?;b[..4].copy_from_slice(b"OSC1");put(&mut b,4,seq);put(&mut b,12,t1);match s.send(&b[..20]) {
+            Ok(20)=>sent+=1,
+            Ok(n)=>{failure=Some(format!("short clock send: {n}"));failure_stage="clock_send";break;},
+            Err(e)=>{failure=Some(e.to_string());failure_stage="clock_send";break;}
+        }
         match s.recv(&mut b){
             Ok(36) if &b[..4]==b"OSC1"&&get(&b,4)==seq&&get(&b,12)==t1=>{
                 responses+=1; valid+=1;
@@ -32,19 +37,20 @@ pub fn receive_session(s:UdpSocket, cancelled:impl Fn()->bool, mut pcm:impl FnMu
             },
             Ok(_)=>{responses+=1;},
             Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{timeouts+=1;},
-            Err(e)=>return Err(e.into())
+            Err(e)=>{failure=Some(e.to_string());failure_stage="clock_receive";break;}
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     let mut rtts:Vec<u64>=observations.iter().filter(|v|v["accepted"].as_bool()==Some(true)).filter_map(|v|v["rtt_ns"].as_u64()).collect();
     rtts.sort_unstable();
     let selected=rtts.first().map(|m|rtts.iter().filter(|r|**r<=m.saturating_add(2_000_000)).count()).unwrap_or(0);
-    let diagnostics=json!({"requests_sent":32,"responses_received":responses,"responses_valid":valid,"timeouts_or_interruptions":timeouts,"samples_accepted":accepted,"samples_selected":selected,"min_rtt_ns":rtts.first(),"median_rtt_ns":rtts.get(rtts.len()/2),"max_rtt_ns":rtts.last(),"observations":observations});
+    let diagnostics=json!({"requests_sent":sent,"responses_received":responses,"responses_valid":valid,"timeouts_or_interruptions":timeouts,"samples_accepted":accepted,"samples_selected":selected,"min_rtt_ns":rtts.first(),"median_rtt_ns":rtts.get(rtts.len()/2),"max_rtt_ns":rtts.last(),"observations":observations});
+    if let Some(error)=failure{return Ok(json!({"qualified":false,"stage":failure_stage,"error":error,"clock_diagnostics":diagnostics}));}
     let mapping=match est.estimate(){Some(m)=>m,None=>return Ok(json!({"qualified":false,"stage":"clock_estimation","error":"clock estimation failed","failure_reason":if selected<4 {"insufficient_low_rtt_samples"} else {"regression_or_offset_rejected"},"clock_diagnostics":diagnostics}))};
     let nonce=now()?;let mut session=None;
     for _ in 0..5{
         check()?;
-        b[..4].copy_from_slice(b"OSQ3");put(&mut b,4,nonce);s.send(&b[..12])?;
+        b[..4].copy_from_slice(b"OSQ3");put(&mut b,4,nonce);if let Err(e)=s.send(&b[..12]){return Ok(json!({"qualified":false,"stage":"session_send","error":e.to_string(),"clock_diagnostics":diagnostics}));}
         match s.recv(&mut b){
             Ok(52) if &b[..4]==b"OSS3"&&get(&b,4)==nonce=>{
                 let id=u32::try_from(get(&b,44))?;
@@ -52,10 +58,10 @@ pub fn receive_session(s:UdpSocket, cancelled:impl Fn()->bool, mut pcm:impl FnMu
             },
             Ok(_)=>{},
             Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
-            Err(e)=>return Err(e.into())
+            Err(e)=>return Ok(json!({"qualified":false,"stage":"session_receive","error":e.to_string(),"clock_diagnostics":diagnostics}))
         }
     }
-    let cfg=session.ok_or("no session offer")?;
+    let cfg=match session{Some(c)=>c,None=>return Ok(json!({"qualified":false,"stage":"session_offer","error":"no session offer","clock_diagnostics":diagnostics}))};
     let mut rx=Receiver::new(cfg,mapping,now()?)?;
     let expected=reference(cfg.total_frames,&cancelled)?;
     check()?;
