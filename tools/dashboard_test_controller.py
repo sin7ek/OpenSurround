@@ -92,6 +92,14 @@ class TestController:
                 self.process.send_signal(signal.SIGINT)
             return self.status()
 
+    def native_report(self):
+        """Preserve the complete bounded native run, not only the UI tail."""
+        with self.lock:
+            if self.kind != "native" or not self.log:
+                return ""
+            with self.log.open("rb") as f:
+                return f.read(1024 * 1024).decode("utf-8", "replace")
+
     def tail(self):
         with self.lock:
             if not self.log:
