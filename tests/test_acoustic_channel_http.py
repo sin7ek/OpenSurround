@@ -37,7 +37,7 @@ def serve_mock(port, directory):
     acoustic_lab.detect=lambda:[{"device":"mock","model":"UMIK-1 (mock)","format":"S24_3LE","rate":RATE,"channels":2}]
     original_init=acoustic_lab.AcousticLab.__init__
     def init(self,directory):
-        original_init(self,directory)
+        original_init(self,directory, mic_lock_path=Path(directory)/"test-mic.lock")
         if not self.profiles():
             text='"Sens Factor =-1.0dB, SERNO: 123"\n'+"\n".join(f"{f} 0" for f in np.geomspace(10,24000,30))
             self.import_profile(text,90)

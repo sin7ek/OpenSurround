@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from acoustic_mic_lock import MicrophoneLease
 
 RATE = 48000
 MAX_PROFILE = 65536
@@ -95,7 +96,8 @@ def levels(samples):
 
 
 class AcousticLab:
-    def __init__(self, directory):
+    def __init__(self, directory, mic_lock_path=None):
+        self.mic_lock_path = mic_lock_path
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         from acoustic_library import MeasurementLibrary
@@ -143,6 +145,25 @@ class AcousticLab:
                     "meter":self.meter,"result":self.result,"mode":self.mode,
                     "meter_time":self.meter_time}
 
+    def _launch_capture(self, lease, target, args):
+        # The worker owns the lease until capture cleanup (including arecord
+        # termination and wait) has completed, even when a capture fails.
+        def run():
+            try:
+                target(*args)
+            finally:
+                with self.lock:
+                    lease.close()
+                    self.active = False
+                    self.mode = None
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except BaseException:
+            lease.close()
+            self.active = False
+            self.mode = None
+            raise
+
     def start(self, seconds=10, sweep_request=None, playback=None, level_channel=None, channel_calibration=None):
         if type(seconds) is not int or not 1 <= seconds <= 30:
             raise ValueError("Capture duration must be 1–30 seconds")
@@ -152,12 +173,13 @@ class AcousticLab:
             devices = detect()
             if len(devices)!=1:
                 raise RuntimeError("Connect exactly one supported USB measurement microphone")
+            lease = MicrophoneLease(self.mic_lock_path)
             self.active, self.result, self.meter = True, None, None
             self.mode = "level" if level_channel is not None else ("sweep" if sweep_request else "capture")
             self.stop_event.clear()
             self.hold = None
             self.meter_time = None
-            threading.Thread(target=self.capture,args=(devices[0]["device"],seconds,sweep_request,playback,level_channel,channel_calibration),daemon=True).start()
+            self._launch_capture(lease, self.capture, (devices[0]["device"],seconds,sweep_request,playback,level_channel,channel_calibration))
 
     def start_sweep(self, kind, channel, orientation, volume_ack, label='', playback=None, metadata=None, channel_calibration=None):
         from acoustic_library import validate_metadata
@@ -269,8 +291,6 @@ class AcousticLab:
             with self.lock:
                 self.process = None
                 self.result = result
-                self.active = False
-                self.mode = None
 
     def stop_capture(self):
         with self.lock:
@@ -303,10 +323,11 @@ class AcousticLab:
             devices = detect()
             if len(devices)!=1:
                 raise RuntimeError("Connect exactly one supported USB measurement microphone")
+            lease = MicrophoneLease(self.mic_lock_path)
             self.active, self.mode, self.meter = True, "monitor", None
             self.hold = self.meter_time = None
             self.stop_event.clear()
-            threading.Thread(target=self.monitor_capture,args=(devices[0]["device"],),daemon=True).start()
+            self._launch_capture(lease, self.monitor_capture, (devices[0]["device"],))
 
     def stop_monitor(self):
         with self.lock:
@@ -353,7 +374,5 @@ class AcousticLab:
         finally:
             with self.lock:
                 self.process = None
-                self.active = False
-                self.mode = None
                 if error:
                     self.result = {"state":"failed","error":error,"finished":time.time()}

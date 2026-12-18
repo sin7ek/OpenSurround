@@ -197,3 +197,7 @@ Physical acceptance checklist:
   calibration and pass/fail evidence locally.
 
 Do not describe synthetic tests as physical DLNA/UMIK-1 validation.
+
+## Independent service installation
+
+See [Running alongside OpenSurround](openacoustic-service.md) for a persistent user service and shared microphone ownership.
