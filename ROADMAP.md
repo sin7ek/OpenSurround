@@ -1,5 +1,5 @@
 # Development roadmap
-2026-12-15 — ordered by dependencies; version numbers for future features are provisional.
+2026-12-18 — ordered by dependencies; version numbers for future features are provisional.
 
 1. **Native Android acceptance:** pin artifact and matching server revision, install on one spare phone, Native Lab transport only first, export JSON, then low-level audible output, then two physical nodes; verify recovery, drift and routing. Gate: recorded evidence, not just CI.
 2. **OpenAcoustic v0.7 Validation:** repeatability, reference comparison, measured vs predicted PEQ, profile overlays; tests using saved JSON; investigate clock drift/high-frequency rolloff; establish local reference capture. Gate: reproducible metrics and A/B/A.
@@ -8,7 +8,8 @@
 5. **Android Capture:** USB host capability and actual 48k/24-bit data validation, no AGC/noise suppression/resampling; battery-powered stativ node, guided spatial labels/countdown. ESP32 optional after USB compatibility proven.
 6. **Physical 5.1.2:** FL/FR, C/LFE, RL/RR, HL/HR; safe channel tests, acoustic timing, long-run stability. Do not equate transport with decoder or bass management.
 7. **Device control and preference:** WiiM/SVS/HA read-only discovery first, opt-in safe writes and rollback, blind A/B, personal target, independent fronts/sub optimization.
-8. **Media sources and advanced acoustics:** Plex/Jellyfin, HDMI/eARC feasibility, decoding, lip sync, impulse/decay after timing validation.
-9. **Distribution:** signed Android releases, Docker, HA app, hardware compatibility, security and setup docs.
+8. **OpenAcoustic — device profiling and constrained EQ optimization (backlog):** after the current surround/channel-calibration work and repeatable measured-vs-predicted validation, add reusable capability profiles for parametric EQ, fixed-band graphic EQ, bass/treble controls, discrete presets and measurement-only devices. First reference device: SMSL A50 Pro with Wharfedale Diamond 12.0 nearfield speakers on a PC. Use a neutral reference and repeatable, fixed-position measurements of individual control settings to characterize actual differential responses; verify intermediate steps, interactions and relevant input/firmware differences before fitting or sharing a profile. Separate versioned/importable/exportable device response profiles from room/speaker measurements; optimize only available discrete settings against the selected target, with conservative headroom limits and multi-position weighting. Compare native tone-control recommendations with software PEQ (e.g. Equalizer APO); verify predicted vs measured responses and validate profile reuse on a second A50 Pro in another setup. Manual settings and before/after validation first; optional IR/HA control and remote microphone capture later, with explicit state confirmation and safe rollback. No hardware writes or development started yet.
+9. **Media sources and advanced acoustics:** Plex/Jellyfin, HDMI/eARC feasibility, decoding, lip sync, impulse/decay after timing validation.
+10. **Distribution:** signed Android releases, Docker, HA app, hardware compatibility, security and setup docs.
  
 OpenAcoustic remains standalone. Shared node capabilities and protocol boundaries, not forced coupling. Update PROJECT_STATUS.md after each gate.
