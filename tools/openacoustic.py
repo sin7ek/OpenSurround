@@ -13,6 +13,7 @@ import traceback
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from acoustic_lab import AcousticLab
+from acoustic_ha import HomeAssistant
 from acoustic_channels import (analyze_channels, channel_context, library_metadata,
                                renderer_identity, profile_identity)
 
@@ -22,7 +23,17 @@ def main():
     p.add_argument("--port", type=int, default=8099)
     p.add_argument("--password-file", type=Path)
     p.add_argument("--data-dir", type=Path, default=Path.home()/".local/share/opensurround/acoustic")
+    p.add_argument("--ha-url", default=os.environ.get("OPENACOUSTIC_HA_URL", ""))
+    p.add_argument("--ha-token-file", type=Path, default=os.environ.get("OPENACOUSTIC_HA_TOKEN_FILE"))
     a = p.parse_args()
+    ha = None
+    if a.ha_url or a.ha_token_file:
+        if not a.ha_url or not a.ha_token_file:
+            p.error("Set both --ha-url and --ha-token-file, or neither")
+        try:
+            ha = HomeAssistant(a.ha_url, a.ha_token_file)
+        except ValueError as exc:
+            p.error(str(exc))
     a.enable_tests = True
     acoustic = AcousticLab(a.data_dir)
     dlna_devices = {}
@@ -98,6 +109,14 @@ def main():
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("Invalid request")
+                if self.path == "/api/acoustic/ha/players":
+                    if ha is None:
+                        raise ValueError("Home Assistant is not configured on this server")
+                    with dlna_lock:
+                        if acoustic.active:
+                            raise RuntimeError("Wait until capture completes")
+                        self.reply_json({"players":ha.players()})
+                    return
                 if self.path == "/api/acoustic/channels":
                     before, after = data.get("before"), data.get("after", [])
                     if not isinstance(before, list) or len(before) != 5 or not isinstance(after, list) or len(after) not in (0,5):
@@ -265,6 +284,18 @@ def main():
                                            ("state","rms_dbfs","peak_dbfs","estimated_snr_db",
                                             "noise_corrected_rms_dbfs","background_dbfs","stability_db")},
                                            level_check_finished=verified["finished"])
+                                # HA is optional; failed reads are recorded but never block
+                                # an otherwise valid measurement. No device writes.
+                                if ctx.get("ha_entity"):
+                                    try:
+                                        ctx["home_assistant"] = (ha.snapshot(ctx["ha_entity"]) if ha else
+                                            {"status":"not_configured","entity_id":ctx["ha_entity"],"retrieved_at":time.time()})
+                                    except RuntimeError:
+                                        ctx["home_assistant"] = {"status":"read_failed","entity_id":ctx["ha_entity"],
+                                                                    "retrieved_at":time.time()}
+                                if ctx.get("home_assistant", {}).get("status") == "reported":
+                                    ctx["settings_source"] = ("operator-and-home-assistant-reported" if
+                                        ctx["settings_source"] == "operator-reported" else "home-assistant-reported")
                                 metadata = library_metadata(ctx)
                         acoustic.start_sweep(data.get("kind"), data.get("channel"),
                                              data.get("orientation"), data.get("volume_ack"), data.get("label",""),
@@ -322,6 +353,7 @@ def main():
             elif self.path == "/api/status":
                 from acoustic_dlna import interfaces
                 data = acoustic.status()
+                data["ha_enabled"] = ha is not None
                 try:
                     data["interfaces"] = interfaces()
                 except (OSError, ValueError, subprocess.SubprocessError):

@@ -11,13 +11,13 @@ not depend on OpenSurround Android nodes, change device volume or install DSP.
    outputs must remain full-range. Ungroup all DLNA renderers. Position
    the UMIK-1 at the main listening position; import the appropriate
    calibration in Settings and select the active microphone channel.
-2. Open **Channel Calibration**. Enter a unique session name and position.
+2. Open **Channel Calibration**. An automatic session name and MLP position are supplied; edit them when needed or choose New session.
    Select **Before**, scan DLNA on the LAN interface, and map FL/FR/C/SL/SR
    to discovered renderers and outputs. A renderer may drive independent
    left and right speakers; mono sends identical stereo samples and is
    valid only if exactly one physical speaker plays. Check actual wiring.
    The browser remembers mapped endpoints, not automatic audio routing.
-3. Enter current gain and EQ/RoomFit settings for each speaker. Confirm
+3. Optionally enter current gain and EQ/RoomFit settings under the speaker’s collapsed manual metadata section, or map a Home Assistant player (see below). Missing notes, gain and EQ never prevent a level check or sweep and are recorded as unknown/not recorded. Confirm
    safe volume and isolation. Start quietly; the pink-noise selector
    defaults to -12 dBFS and allows up to -6 dBFS. These are digital peaks,
    not an SPL target. The sweep remains capped at -12 dBFS; a valid
@@ -28,7 +28,7 @@ not depend on OpenSurround Android nodes, change device volume or install DSP.
 4. For each of five channels, run Pink noise then Measure sweep. The
    response is saved as a new ordinary library record with a capture
    snapshot: observed renderer identity/name/IP/model, channel/output,
-   stated session/stage/position/gain/EQ/notes, microphone orientation
+   stated session/stage/position and any optional gain/EQ/notes, HA-reported device metadata if mapped, microphone orientation
    and calibration fingerprint, digital signal and level-check statistics.
    Reported amplifier settings are not read from the hardware. Existing
    measurements are not migrated or rewritten. Descriptive library
@@ -47,7 +47,7 @@ not depend on OpenSurround Android nodes, change device volume or install DSP.
    are incremental, not replacement profiles. Verify manually; do not
    boost nulls. Trim after PEQ includes the predicted midband change.
 7. Apply chosen trims/PEQ manually with sufficient headroom. Set **After**
-   and update current gain/EQ fields. Repeat all five sweeps with the same
+   and optionally update current gain/EQ fields (HA metadata is refreshed automatically if mapped). Repeat all five sweeps with the same
    microphone, calibration, position, renderers, outputs and test level.
    Select the original Before series and new After series for verification.
    Results compare to the original front reference, not a renormalized
@@ -57,6 +57,61 @@ not depend on OpenSurround Android nodes, change device volume or install DSP.
    positions separately before applying narrow or large corrections.
    Channel timing, propagation delay, phase and absolute SPL remain
    outside this module; a shared-clock timing method is a future task.
+
+
+## Optional Home Assistant metadata
+
+Works with the ordinary HA REST API and integrations including
+[mjcumming/wiim](https://github.com/mjcumming/wiim). No HA installation, token,
+or integration is required for basic measurements.
+
+Create a long-lived access token in a dedicated non-admin HA user account
+where feasible (the token inherits that account's permissions).
+Store it only on the acoustic server, in a file accessible only by its user.
+For example:
+
+```sh
+install -d -m 700 ~/.config/opensurround
+umask 077
+read -rsp 'HA access token: ' HA_TOKEN; echo
+printf '%s\n' "$HA_TOKEN" > ~/.config/opensurround/acoustic-ha.token
+unset HA_TOKEN
+chmod 600 ~/.config/opensurround/acoustic-ha.token
+```
+
+Append these options to the **existing** OpenAcoustic startup command,
+using your own local HA origin. Prefer HTTPS with a trusted certificate
+where available; HTTP transmits the bearer token in cleartext on the LAN.
+
+```sh
+--ha-url http://homeassistant.local:8123 \
+--ha-token-file ~/.config/opensurround/acoustic-ha.token
+```
+
+Alternatively use the server-side environment variables
+`OPENACOUSTIC_HA_URL` and `OPENACOUSTIC_HA_TOKEN_FILE`. Never enter the
+token in the browser or store it in Git or a measurement report. Use both
+options or neither.
+
+1. Open Channel Calibration and scan DLNA as usual.
+2. Select **Find HA players**; explicitly map the relevant WiiM
+   `media_player.*` to each DLNA renderer. FL/FR or SL/SR using the same
+   renderer share the mapping. Group-master entities are excluded.
+3. On every valid sweep the server reads a fresh HA state response before
+   starting capture. It stores only the mapped player's audio attributes
+   (e.g. volume, mute, sound mode, source) and related audio entities
+   matched by the exact entity-ID prefix plus known suffixes (e.g. EQ/PEQ
+   preset, RoomFit, channel balance, output mode and pre-gain if exposed).
+   Custom renamed entities may not match. Related prefix matches are not
+   verified device-registry relationships. Raw HA state timestamps and
+   the read time accompany the snapshot, which is HA-reported cached state,
+   not necessarily the actual real-time WiiM DSP. It cannot determine
+   the physical amplifier knob position. Missing entities remain absent.
+4. A HA read failure is recorded as such; it does not prevent an otherwise
+   valid sweep. A manual safety confirmation and exact-channel, unchanged
+   settings level-check gate still apply. No HA service calls or device
+   changes are made, and no unrelated states or credentials are retained.
+   Keep the lab and HA endpoint on a trusted network.
 
 ## Installation and validation
 
@@ -74,7 +129,7 @@ python -m compileall -q tools
 # Restart the existing OpenAcoustic Lab service and refresh the browser.
 ```
 
-The tests use synthetic signals and a mock microphone/renderer on loopback.
+The tests use synthetic signals, a mock microphone/renderer and a mock read-only HA endpoint on loopback.
 They never play audio. If the existing pytest suite is installed, also run
 `python -m pytest -q tests/test_acoustic*.py`.
 

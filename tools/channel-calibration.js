@@ -6,13 +6,24 @@
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(storage) || '{}') || {}; } catch (_) {}
   const fields = ['chSession','chPosition','chMic','chAngle','chPeak'];
+  function newSessionLabel() {
+    const d=new Date(); return 'Calibration '+d.toLocaleDateString('sv-SE')+' '+d.toLocaleTimeString('en-GB');
+  }
   for (const id of fields) if (typeof saved[id] === 'string') el(id).value = saved[id];
+  let autoSession=newSessionLabel();
+  if(!el('chSession').value.trim())el('chSession').value=autoSession;
+  if(!el('chPosition').value.trim())el('chPosition').value='MLP';
+  const session=()=>el('chSession').value.trim()||autoSession;
+  const position=()=>el('chPosition').value.trim()||'MLP';
+  let haPlayers=[];
+  const haMapping = saved.haMapping && typeof saved.haMapping==='object' ? saved.haMapping : {};
   let devices = [], runs = [], report = null, status = null, pending = null, pass = null,
       sending = false, analyzing = false, stopped = false, selections = {}, readSequence=0;
   const rows = {};
   function remember() {
     try {
       const data = Object.fromEntries(fields.map(id=>[id,el(id).value]));
+      data.haMapping=haMapping;
       data.mapping = Object.fromEntries(names.map(k=>[k,{
         renderer: rows[k].renderer.value, output:rows[k].output.value,
         gain:rows[k].gain.value,eq:rows[k].eq.value,notes:rows[k].notes.value
@@ -34,31 +45,52 @@
     renderer.append(new Option('Scan and select renderer',cfg.renderer||''));
     output.append(new Option('Left','left'),new Option('Right','right'),new Option('Mono (dual signal)','mono'));
     output.value=cfg.output||({FL:'left',FR:'right',C:'mono',SL:'left',SR:'right'}[k]);
-    renderer.onchange=output.onchange=invalidate;
+    output.onchange=invalidate;
+    renderer.onchange=()=>{fillHA(k);invalidate();};
+    const ha=document.createElement('select'),haLabel=labeled('Home Assistant player (optional)',ha);
+    haLabel.hidden=true;
+    ha.onchange=()=>{
+      if(renderer.value)haMapping[renderer.value]=ha.value;
+      for(const n of names)fillHA(n);
+      invalidate();
+    };
     const gain=input('WiiM volume, amp setting',160,cfg.gain),eq=input('EQ / RoomFit profile or OFF',160,cfg.eq),
           notes=input('Optional notes / speaker model',300,cfg.notes);
     const noise=tag('button','Pink noise'),sweep=tag('button','Measure sweep'),info=tag('small','');
     noise.onclick=()=>capture(k,'level'); sweep.onclick=()=>capture(k,'sweep');
     const card=tag('div',''), grid=tag('div',''); grid.className='appearance-grid';
     card.style.cssText='padding:12px 0;border-bottom:1px solid var(--border)';
-    grid.append(labeled('Renderer',renderer),labeled('Output',output),labeled('Current gain',gain),
-                labeled('Current EQ',eq),labeled('Notes',notes));
+    grid.append(labeled('Renderer',renderer),labeled('Output',output),haLabel);
+    const optional=tag('details',''),manual=tag('div','');
+    optional.append(tag('summary','Optional manual metadata'));
+    manual.className='appearance-grid';
+    manual.append(labeled('Gain / amplifier setting',gain),labeled('EQ / RoomFit',eq),labeled('Notes',notes));
+    optional.append(manual);
     const actions=tag('p','');actions.append(noise,' ',sweep,' ',info);
-    card.append(tag('h4',k),grid,actions);el('chMap').append(card);
-    rows[k]={renderer,output,gain,eq,notes,noise,sweep,info};
+    card.append(tag('h4',k),grid,optional,actions);el('chMap').append(card);
+    rows[k]={renderer,output,ha,haLabel,gain,eq,notes,noise,sweep,info};
   }
+  function fillHA(k) {
+    const r=rows[k];if(!r)return;
+    const mapped=haMapping[r.renderer.value]||'';
+    r.ha.replaceChildren(new Option('No HA mapping',''));
+    for(const d of haPlayers)r.ha.append(new Option(d.name+' · '+d.entity_id+(d.available?'':' (unavailable)'),d.entity_id));
+    if(mapped&&!haPlayers.some(d=>d.entity_id===mapped))r.ha.append(new Option(mapped+' (saved mapping)',mapped));
+    r.ha.value=mapped;
+  }
+  for(const k of names)fillHA(k);
   function context(k) {
     const r=rows[k];
     return {speaker:k,stage:el('chStage').value,output:r.output.value,
-            session:el('chSession').value.trim(),position:el('chPosition').value.trim(),
+            session:session(),position:position(),
             gain:r.gain.value.trim(),eq:r.eq.value.trim(),notes:r.notes.value.trim(),
-            orientation:Number(el('chAngle').value),isolated:true};
+            orientation:Number(el('chAngle').value),isolated:true,
+            ...(status?.ha_enabled&&r.ha.value?{ha_entity:r.ha.value}:{})};
   }
   function request(k) {
     const r=rows[k], dev=devices.find(d=>d.identity===r.renderer.value), ctx=context(k);
     if (!dev) throw Error('Scan and select a current renderer for '+k);
     if (!el('chSafe').checked) throw Error('Confirm safe listening volume and isolated routing first');
-    if (!ctx.session || !ctx.position || !ctx.gain || !ctx.eq) throw Error('Enter session, position, current gain and EQ for '+k);
     // Catch duplicate or ambiguous physical output mappings before playing.
     for (const other of names.filter(n=>n!==k)) {
       const o=rows[other];
@@ -75,12 +107,16 @@
     const locked=Boolean(sending||pending||status?.active);
     const available=!!token && status?.devices?.length===1 && !locked;
     el('chScan').disabled=!token||locked;
+    el('chNewSession').disabled=locked||analyzing;
+    el('chHaScan').disabled=!token||locked||!status?.ha_enabled;
     el('dlnaScan').disabled ||= locked;
     el('chStop').disabled=!locked;
     for(const id of [...fields,'chStage','chIp','chSafe'])el(id).disabled=locked;
     for(const k of names){
       const r=rows[k];
       for(const field of ['renderer','output','gain','eq','notes'])r[field].disabled=locked;
+      r.haLabel.hidden=!status?.ha_enabled;
+      r.ha.disabled=locked||!r.renderer.value;
       r.noise.disabled=!available||!devices.some(d=>d.identity===r.renderer.value);
       let eligible=false;
       try{eligible=pass?.key===identity(request(k))&&Date.now()-pass.at<290000;}catch(_){}
@@ -96,6 +132,7 @@
       if(devices.some(d=>d.identity===prev))s.value=prev;
       else if(prev){const o=new Option('Previously mapped renderer not found',prev);o.disabled=true;s.append(o);s.value=prev;}
     }
+    for(const k of names)fillHA(k);
     el('chScanStatus').textContent=list.length+' renderer(s) found';remember();buttons();
   };
   el('chScan').onclick=async()=>{
@@ -103,7 +140,27 @@
     try{await scanRenderers(el('chIp').value);}catch(e){el('chScanStatus').textContent=e.message;}
     finally{sending=false;buttons();}
   };
-  for(const id of fields){el(id).onchange=()=>{invalidate();if(id==='chSession'||id==='chPosition'){selections={};report=null;el('chResults').replaceChildren();el('chExport').disabled=true;draw();refreshRuns();}};}
+  function changeSeries() {
+    selections={};report=null;el('chResults').replaceChildren();el('chExport').disabled=true;draw();refreshRuns();
+  }
+  for(const id of fields){el(id).onchange=()=>{
+    if(id==='chSession'&&!el(id).value.trim())el(id).value=autoSession;
+    if(id==='chPosition'&&!el(id).value.trim())el(id).value='MLP';
+    invalidate();if(id==='chSession'||id==='chPosition')changeSeries();
+  };}
+  el('chNewSession').onclick=()=>{
+    autoSession=newSessionLabel();el('chSession').value=autoSession;el('chStage').value='before';
+    invalidate();changeSeries();
+  };
+  el('chHaScan').onclick=async()=>{
+    sending=true;buttons();el('chHaStatus').textContent='Reading HA players…';
+    try{
+      const data=await dlnaPost('ha/players',{});haPlayers=data.players;
+      for(const k of names)fillHA(k);
+      el('chHaStatus').textContent=haPlayers.length+' media players found · select the corresponding WiiM.';
+    }catch(e){el('chHaStatus').textContent='HA unavailable: '+e.message+' · measurement remains available.';}
+    finally{sending=false;buttons();}
+  };
   el('chStage').onchange=invalidate;
   el('chSafe').onchange=()=>{if(!el('chSafe').checked)pass=null;buttons();};
   async function capture(k,mode) {
@@ -128,6 +185,7 @@
   };
   window.channelView = a => {
     status=a;
+    el('chHaControls').hidden=!a.ha_enabled;
     const ip=el('chIp'),prior=ip.value;
     const interfaces=a.interfaces||[];
     if (JSON.stringify([...ip.options].map(o=>o.value))!==JSON.stringify(interfaces.map(i=>i.ip))){
@@ -147,7 +205,7 @@
         if(['ready','acceptable'].includes(l.state))pass={key,at:Date.now(),finished:result.finished};
         el('chStatus').textContent=k+' · '+rows[k].info.textContent;
       }else if(mode==='sweep'&&result.response?.channel_calibration?.speaker===k){
-        rows[k].info.textContent='Saved · '+result.response.estimated_snr_db.toFixed(1)+' dB SNR';
+        rows[k].info.textContent='Saved · '+result.response.estimated_snr_db.toFixed(1)+' dB SNR'+haSummary(result.response.channel_calibration);
         el('chStatus').textContent=k+' · saved in Library';
         refreshRuns(result.response);
       }else el('chStatus').textContent='Capture result did not match request; repeat.';
@@ -164,8 +222,8 @@
         const field=stage+k,s=document.createElement('select');s.style.maxWidth='100%';
         s.append(new Option('Select measurement',''));
         for(const r of runs.filter(r=>r.channel_calibration?.speaker===k&&r.channel_calibration?.stage===stage&&
-            r.channel_calibration.session===el('chSession').value.trim()&&r.channel_calibration.position===el('chPosition').value.trim())){
-          s.append(new Option(new Date(r.created*1000).toLocaleString()+' · '+r.channel_calibration.eq,r.id));
+            r.channel_calibration.session===session()&&r.channel_calibration.position===position())){
+          s.append(new Option(new Date(r.created*1000).toLocaleString()+ (r.channel_calibration.eq?' · '+r.channel_calibration.eq:'')+haSummary(r.channel_calibration),r.id));
         }
         if([...s.options].some(o=>o.value===selections[field]))s.value=selections[field];
         s.disabled=analyzing;s.onchange=()=>{selections[field]=s.value;report=null;el('chExport').disabled=true;el('chResults').replaceChildren();draw();};
@@ -190,7 +248,7 @@
   async function analyze(optimize){
     if(analyzing)return;
     try{
-      const ids=stage=>names.map(k=>selections[stage+k]).filter(id=>id&&runs.some(r=>r.id===id&&r.channel_calibration?.session===el('chSession').value.trim()&&r.channel_calibration?.position===el('chPosition').value.trim()));
+      const ids=stage=>names.map(k=>selections[stage+k]).filter(id=>id&&runs.some(r=>r.id===id&&r.channel_calibration?.session===session()&&r.channel_calibration?.position===position()));
       const before=ids('before'),after=ids('after');
       if(before.length!==5||![0,5].includes(after.length))throw Error('Select exactly five Before and either zero or five After measurements.');
       analyzing=true;el('chAnalyze').disabled=el('chOptimize').disabled=true;renderRuns();
@@ -202,6 +260,22 @@
     finally{analyzing=false;el('chAnalyze').disabled=el('chOptimize').disabled=false;renderRuns();}
   }
   el('chAnalyze').onclick=()=>analyze(false);el('chOptimize').onclick=()=>analyze(true);
+  function haSummary(c){
+    const ha=c?.home_assistant;if(!ha)return '';
+    if(ha.status!=='reported')return ' · HA '+ha.status.replaceAll('_',' ');
+    const a=ha.attributes||{},items=[];
+    if(typeof a.volume_level==='number')items.push('HA volume '+Math.round(a.volume_level*100)+'%');
+    if(a.sound_mode)items.push('EQ '+a.sound_mode);
+    for(const [id,v] of Object.entries(ha.related_entities||{})){
+      if(v.state==null||['unknown','unavailable'].includes(v.state))continue;
+      if(/_(parametric_eq_preset|peq_preset|roomfit|room_fit|roomfit_preset|roomfit_profile|channel_balance|pre_gain|pregain)$/.test(id))
+        items.push(id.split('.').at(-1).replace(ha.entity_id.split('.').at(-1)+'_','').replaceAll('_',' ')+' '+v.state+(v.unit_of_measurement?' '+v.unit_of_measurement:''));
+    }
+    return ' · '+(items.length?items.join(' · '):'HA metadata saved');
+  }
+  function captureSummary(c) {
+    return [c.gain,c.eq].filter(Boolean).join(' · ')+(c.gain||c.eq?'':'Manual metadata not recorded')+haSummary(c);
+  }
   function renderReport(){
     const table=tag('table',''),head=tag('tr',''),root=el('chResults');
     for(const t of ['Speaker','Level vs ref (dB)','Trim (dB)','Trim after PEQ (dB)','Shape RMS · before → predicted',...(report.has_after?['After vs ref (dB)','Remaining trim (dB)','After shape RMS (dB)']:[])])head.append(tag('th',t));
@@ -213,7 +287,7 @@
     }
     root.replaceChildren(table,tag('p','Positive trim = raise the channel, negative = attenuate. Preserve digital/amp headroom (or attenuate other channels instead).'));
     for(const r of report.channels){
-      root.append(tag('h4',r.speaker+' · '+r.capture.renderer.name+' / '+r.capture.output),tag('small','Before: '+r.capture.gain+' · '+r.capture.eq+(r.after_capture?' | After: '+r.after_capture.gain+' · '+r.after_capture.eq:'')));
+      root.append(tag('h4',r.speaker+' · '+r.capture.renderer.name+' / '+r.capture.output),tag('small','Before: '+captureSummary(r.capture)+(r.after_capture?' | After: '+captureSummary(r.after_capture):'')));
       root.append(tag('p',r.peq.length?r.peq.map(f=>'PK '+f.frequency+' Hz / '+f.gain_db+' dB / Q '+f.q).join(' · '):'No additional PEQ cuts suggested.'));
     }
     root.append(tag('p',report.qualification));
@@ -245,5 +319,5 @@
     if(!report)return;const u=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
     const a=tag('a','');a.href=u;a.download='channel-calibration.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
   };
-  buttons();if(el('channels').classList.contains('active'))window.channelPage();
+  remember();buttons();if(el('channels').classList.contains('active'))window.channelPage();
 })();

@@ -117,6 +117,21 @@ class ChannelTests(unittest.TestCase):
             self.assertEqual(len(lib.list()),2)
             self.assertEqual(lib.list()[0]["channel_calibration"],ctx)
 
+    def test_optional_metadata_does_not_weaken_capture_context(self):
+        raw=dict(speaker="SR",stage="before",output="right",orientation=90,isolated=True)
+        ctx=channel_context(raw,renderer(3),"right",-12)
+        self.assertEqual(ctx["session"],"Unspecified session")
+        self.assertEqual(ctx["position"],"Unspecified position")
+        self.assertEqual(ctx["gain"],"")
+        self.assertEqual(ctx["eq"],"")
+        self.assertEqual(ctx["settings_source"],"not-recorded")
+        with self.assertRaises(ValueError):
+            channel_context(dict(raw,ha_entity="switch.not_a_player"),renderer(3),"right",-12)
+        with self.assertRaises(ValueError):
+            channel_context(dict(raw,isolated=False),renderer(3),"right",-12)
+        with self.assertRaises(ValueError):
+            channel_context(dict(raw,gain="x"*161),renderer(3),"right",-12)
+
     def test_context_cannot_claim_different_route(self):
         input_ctx=dict(speaker="C",stage="before",output="mono",session="A",position="MLP",
                        gain="fixed",eq="OFF",notes="",orientation=90,isolated=True)

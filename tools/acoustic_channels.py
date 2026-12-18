@@ -7,6 +7,7 @@ import hashlib
 import json
 import numpy as np
 from acoustic_stereo import peq_db
+from acoustic_ha import player_id
 
 CHANNELS = ("FL", "FR", "C", "SL", "SR")
 OUTPUTS = ("left", "right", "mono")
@@ -33,7 +34,8 @@ def channel_context(value, device, kind, noise_peak):
     if not isinstance(value, dict):
         raise ValueError("Invalid channel capture context")
     limits = {"session": 120, "position": 120, "gain": 160, "eq": 160, "notes": 300}
-    if set(value) != {"speaker", "stage", "output", "orientation", "isolated", *limits}:
+    required = {"speaker", "stage", "output", "orientation", "isolated"}
+    if not required <= set(value) or set(value) - required - set(limits) - {"ha_entity"}:
         raise ValueError("Incomplete or unexpected channel metadata")
     if (value["speaker"] not in CHANNELS or value["stage"] not in STAGES or
             kind not in OUTPUTS or value["output"] != kind or
@@ -42,15 +44,22 @@ def channel_context(value, device, kind, noise_peak):
         raise ValueError("Confirm channel, output, orientation and isolated routing")
     clean = {}
     for key, limit in limits.items():
-        v = value[key]
-        if not isinstance(v, str) or len(v) > limit or (key != "notes" and not v.strip()):
-            raise ValueError("Enter current " + key + " for this channel")
+        v = value.get(key, "")
+        if not isinstance(v, str) or len(v) > limit:
+            raise ValueError("Invalid " + key + " metadata")
         clean[key] = v.strip()
+    # The browser generates a stable session label; API clients may omit it.
+    clean["session"] = clean["session"] or "Unspecified session"
+    clean["position"] = clean["position"] or "Unspecified position"
+    ha = value.get("ha_entity", "")
+    if ha != "":
+        clean["ha_entity"] = player_id(ha)
     return dict(clean, speaker=value["speaker"], stage=value["stage"], output=kind,
                 orientation=value["orientation"], reference=REFERENCE, isolated=True,
                 renderer=dict(identity=renderer_identity(device), name=device["name"],
                               peer=device["peer"], model=device.get("model", "")),
-                noise_peak_dbfs=noise_peak, settings_source="operator-reported")
+                noise_peak_dbfs=noise_peak, settings_source="operator-reported" if
+                clean["gain"] or clean["eq"] or clean["notes"] else "not-recorded")
 
 
 def library_metadata(ctx):

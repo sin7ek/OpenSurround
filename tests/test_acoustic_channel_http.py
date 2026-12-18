@@ -12,6 +12,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import time
 import unittest
 from urllib.request import Request, urlopen
@@ -80,8 +82,28 @@ class ChannelHttpTests(unittest.TestCase):
             sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
         self.base=f"http://127.0.0.1:{port}"
         self.auth="Basic "+base64.b64encode(("ows:"+PASSWORD).encode()).decode()
+        # Minimal read-only HA mock, separate from the actual OpenAcoustic process.
+        from test_acoustic_channel_ha import STATES
+        class HAHandler(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_GET(self):
+                if self.path!="/api/states" or self.headers.get("Authorization")!="Bearer mock-ha-token":
+                    self.send_error(403);return
+                if self.server.fail:
+                    self.send_error(503);return
+                body=json.dumps(STATES).encode()
+                self.send_response(200);self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+        self.ha=ThreadingHTTPServer(("127.0.0.1",0),HAHandler)
+        self.ha.fail=False
+        thread=threading.Thread(target=self.ha.serve_forever,daemon=True);thread.start()
+        self.addCleanup(self.ha.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.ha.shutdown)
+        token_file=Path(self.tmp.name)/"ha.token";token_file.write_text("mock-ha-token");token_file.chmod(0o600)
+        env=dict(os.environ,OPENACOUSTIC_HA_URL=f"http://127.0.0.1:{self.ha.server_port}",
+                 OPENACOUSTIC_HA_TOKEN_FILE=str(token_file))
         self.proc=subprocess.Popen([sys.executable,__file__,"--mock",str(port),self.tmp.name],
-                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env)
         self.addCleanup(self.stop)
         self.token=""
         for _ in range(100):
@@ -125,6 +147,30 @@ class ChannelHttpTests(unittest.TestCase):
         self.assertEqual(self.call("/api/acoustic/library")[0]["id"],run["id"])
         with self.assertRaises(HTTPError):self.call("/api/acoustic/sweep",req)
         self.assertEqual(self.call("/api/acoustic/library/"+run["id"])["channel_calibration"],run["channel_calibration"])
+
+    def test_optional_fields_and_ha_snapshot_failure_fallback(self):
+        self.assertTrue(self.call("/api/status")["acoustic"]["ha_enabled"])
+        self.assertEqual(self.call("/api/acoustic/ha/players",{})["players"][0]["entity_id"],"media_player.wiim_pro")
+        d=self.call("/api/acoustic/discover",{"ip":"192.168.10.10"})["devices"][0]
+        ctx=dict(speaker="SR",stage="before",output="right",orientation=90,isolated=True,
+                 ha_entity="media_player.wiim_pro")
+        req=dict(renderer=d["id"],kind="right",channel=0,orientation=90,volume_ack=True,
+                 peak_dbfs=-12,channel_calibration=ctx)
+        self.call("/api/acoustic/level",req);self.wait_result()
+        self.call("/api/acoustic/sweep",req)
+        c=self.wait_result()["response"]["channel_calibration"]
+        self.assertEqual(c["gain"],"")
+        self.assertEqual(c["eq"],"")
+        self.assertEqual(c["settings_source"],"home-assistant-reported")
+        self.assertEqual(c["home_assistant"]["attributes"]["volume_level"],.43)
+        self.assertEqual(c["home_assistant"]["related_entities"]["select.wiim_pro_parametric_eq_preset"]["state"],"Reference")
+        self.ha.fail=True
+        self.call("/api/acoustic/level",req);self.wait_result()
+        self.call("/api/acoustic/sweep",req)
+        c=self.wait_result()["response"]["channel_calibration"]
+        self.assertEqual(c["home_assistant"]["status"],"read_failed")
+        self.assertEqual(len(self.call("/api/acoustic/library")),2)
+
 
     def test_complete_before_after_report_and_ui_assets(self):
         for path,marker in (("/",b"Channel Calibration"),
