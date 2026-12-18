@@ -8,7 +8,7 @@ from acoustic_stereo import RATE, sweep, transfer
 def reference(kind, peak_dbfs=-30):
     if peak_dbfs not in (-30,-24,-21,-18,-15,-12):
         raise ValueError('Invalid sweep peak')
-    if kind not in ("left", "right", "sub", "combined"):
+    if kind not in ("left", "right", "sub", "combined", "mono"):
         raise ValueError("Unknown measurement type")
     return sweep(seconds=5, stop=300 if kind == "sub" else 20000, level_dbfs=-30) * 10**((peak_dbfs+30)/20)
 

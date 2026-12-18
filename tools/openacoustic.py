@@ -13,6 +13,8 @@ import traceback
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from acoustic_lab import AcousticLab
+from acoustic_channels import (analyze_channels, channel_context, library_metadata,
+                               renderer_identity, profile_identity)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -54,6 +56,7 @@ def main():
     expected = "Basic " + base64.b64encode(("ows:" + password).encode()).decode()
     token = secrets.token_urlsafe(32)
     HTML = Path(__file__).with_name("openacoustic.html").read_bytes()
+    CHANNEL_JS = Path(__file__).with_name("channel-calibration.js").read_bytes()
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
@@ -95,6 +98,15 @@ def main():
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("Invalid request")
+                if self.path == "/api/acoustic/channels":
+                    before, after = data.get("before"), data.get("after", [])
+                    if not isinstance(before, list) or len(before) != 5 or not isinstance(after, list) or len(after) not in (0,5):
+                        raise ValueError("Select five before and optionally five after measurements")
+                    self.reply_json(analyze_channels([acoustic.library.read(i) for i in before],
+                                                    [acoustic.library.read(i) for i in after],
+                                                    data.get("low", 100), data.get("high", 4000),
+                                                    data.get("optimize", True) is True))
+                    return
                 if self.path == "/api/acoustic/spatial":
                     from acoustic_stereo import spatial_analysis
                     ids = data.get("ids")
@@ -145,7 +157,9 @@ def main():
                     self.reply_json(result)
                     return
                 if self.path == "/api/acoustic/import":
-                    self.reply_json(acoustic.import_profile(data.get("text"), data.get("orientation")))
+                    with dlna_lock:
+                        level_pass.clear()
+                        self.reply_json(acoustic.import_profile(data.get("text"), data.get("orientation")))
                     return
                 if self.path == "/api/acoustic/stop":
                     acoustic.stop_monitor()
@@ -153,6 +167,7 @@ def main():
                     return
                 if self.path == "/api/acoustic/monitor":
                     with dlna_lock:
+                        level_pass.clear()
                         acoustic.start_monitor()
                     self.reply_json({"accepted":True})
                     return
@@ -170,7 +185,7 @@ def main():
                         for device in devices:
                             key = secrets.token_hex(12)
                             dlna_devices[key] = (data["ip"],device)
-                        self.reply_json({"devices":[{"id":k,"name":v[1]["name"],"peer":v[1]["peer"]} for k,v in dlna_devices.items()]})
+                        self.reply_json({"devices":[{"id":k,"name":v[1]["name"],"peer":v[1]["peer"],"identity":renderer_identity(v[1])} for k,v in dlna_devices.items()]})
                     return
                 if self.path == "/api/acoustic/cancel":
                     with dlna_lock:
@@ -187,44 +202,74 @@ def main():
                         if key not in dlna_devices or type(channel) is not int or channel not in (0,1) or data.get("volume_ack") is not True:
                             raise ValueError("Select renderer, microphone channel and confirm safe volume")
                         ip, device = dlna_devices[key]
-                        playback = Playback(ip,device,kind,level=True,peak_dbfs=data.get("peak_dbfs",-24))
+                        peak = data.get("peak_dbfs", -12)
+                        raw_context = data.get("channel_calibration")
+                        ctx = None
+                        if raw_context is not None:
+                            ctx = channel_context(raw_context, device, kind, peak)
+                            profile = next((p for p in acoustic.profiles() if p["orientation"] == ctx["orientation"]), None)
+                            if profile is None:
+                                raise ValueError("Import the selected microphone calibration first")
+                            ctx["level_profile_sha256"] = profile_identity(profile)
+                        playback = Playback(ip,device,kind,level=True,peak_dbfs=peak)
                         level_pass.clear()
-                        acoustic.start(20,playback=playback,level_channel=channel)
-                        level_pass.update(key=key,channel=channel,kind=kind)
+                        acoustic.start(20,playback=playback,level_channel=channel,channel_calibration=ctx)
+                        level_pass.update(key=key,channel=channel,kind=kind,context=ctx)
                     self.reply_json({"accepted":True})
                     return
                 if self.path == "/api/acoustic/sweep":
                     with dlna_lock:
                         playback = None
+                        ctx = None
+                        metadata = data.get("metadata")
                         key = data.get("renderer")
+                        raw_context = data.get("channel_calibration")
+                        if raw_context is not None and not key:
+                            raise ValueError("Channel calibration requires discovered DLNA renderer")
                         if key:
                             from acoustic_playback import Playback
-                            with dlna_lock:
-                                result = acoustic.result or {}
-                                if result.get("state") == "failed":
-                                    level_pass.clear()
-                                identity = {"key":key,"channel":data.get("channel"),"kind":data.get("kind")}
-                                if acoustic.active:
-                                    raise RuntimeError("Capture already running")
-                                if result.get("level",{}).get("state") in ("ready","acceptable") and all(level_pass.get(k)==v for k,v in identity.items()):
-                                    level_pass["validated"] = result
-                                verified = level_pass.get("validated", {})
-                                if (key not in dlna_devices or not all(level_pass.get(k)==v for k,v in identity.items())
-                                    or verified.get("level",{}).get("state") not in ("ready","acceptable")
+                            if key not in dlna_devices:
+                                raise ValueError("Scan and select renderer again")
+                            ip,device = dlna_devices[key]
+                            if raw_context is not None:
+                                ctx = channel_context(raw_context, device, data.get("kind"), data.get("peak_dbfs"))
+                                if ctx["orientation"] != data.get("orientation"):
+                                    raise ValueError("Calibration orientation changed")
+                                profile = next((p for p in acoustic.profiles() if p["orientation"] == ctx["orientation"]), None)
+                                if profile is None:
+                                    raise ValueError("Import the selected microphone calibration first")
+                                ctx["level_profile_sha256"] = profile_identity(profile)
+                            result = acoustic.result or {}
+                            if acoustic.active:
+                                raise RuntimeError("Capture already running")
+                            if result.get("state") == "failed":
+                                level_pass.clear()
+                            identity = {"key":key,"channel":data.get("channel"),"kind":data.get("kind"),"context":ctx}
+                            matching = all(level_pass.get(k)==v for k,v in identity.items())
+                            if (result.get("level",{}).get("state") in ("ready","acceptable")
+                                    and matching and result.get("channel_calibration") == ctx):
+                                level_pass["validated"] = result
+                            verified = level_pass.get("validated", {})
+                            if (not matching or verified.get("level",{}).get("state") not in ("ready","acceptable")
                                     or time.time()-verified.get("finished",0)>300
-                                    or (level_pass.get("used") and data.get("reuse_level") is not True)):
-                                    raise ValueError("Complete an acceptable or green level check for this renderer and measurement first")
-                                ip,device = dlna_devices[key]
-                                peak = verified["level"]["signal"]["requested_peak_dbfs"]
-                                # Sine sweep has higher RMS than pink noise at equal peak.
-                                # Limit initial sweep to a conservative 6 dB below noise peak.
-                                sweep_peak = max(-30, peak-6)
-                                if sweep_peak not in (-30,-24,-21,-18,-15,-12):
-                                    sweep_peak = -30
-                                playback = Playback(ip,device,data.get("kind"),peak_dbfs=sweep_peak)
+                                    or (level_pass.get("used") and (ctx is not None or data.get("reuse_level") is not True))):
+                                raise ValueError("Complete a new acceptable or green level check for this exact channel and settings first")
+                            peak = verified["level"]["signal"]["requested_peak_dbfs"]
+                            # Sweep peak remains capped at -12 dBFS, at least 6 dB below noise.
+                            sweep_peak = max(-30, min(-12, peak-6))
+                            if sweep_peak not in (-30,-24,-21,-18,-15,-12):
+                                sweep_peak = -30
+                            playback = Playback(ip,device,data.get("kind"),peak_dbfs=sweep_peak)
+                            if ctx is not None:
+                                ctx = dict(ctx, level_check={k:verified["level"][k] for k in
+                                           ("state","rms_dbfs","peak_dbfs","estimated_snr_db",
+                                            "noise_corrected_rms_dbfs","background_dbfs","stability_db")},
+                                           level_check_finished=verified["finished"])
+                                metadata = library_metadata(ctx)
                         acoustic.start_sweep(data.get("kind"), data.get("channel"),
-                                             data.get("orientation"), data.get("volume_ack"), data.get("label",""),playback,data.get("metadata"))
-                        if key and data.get("reuse_level") is True:
+                                             data.get("orientation"), data.get("volume_ack"), data.get("label",""),
+                                             playback,metadata,channel_calibration=ctx)
+                        if key and ctx is None and data.get("reuse_level") is True:
                             level_pass["used"] = True
                         else:
                             level_pass.clear()
@@ -232,6 +277,7 @@ def main():
                     return
                 if self.path == "/api/acoustic/capture":
                     with dlna_lock:
+                        level_pass.clear()
                         acoustic.start(data.get("seconds",10))
                     self.reply_json({"accepted":True})
                     return
@@ -247,6 +293,8 @@ def main():
                 return
             if self.path == "/":
                 body, mime = HTML, "text/html; charset=utf-8"
+            elif self.path == "/channel-calibration.js":
+                body, mime = CHANNEL_JS, "text/javascript; charset=utf-8"
             elif self.path == "/api/acoustic/trash":
                 self.reply_json(acoustic.library.trashed())
                 return

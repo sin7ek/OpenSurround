@@ -52,6 +52,7 @@ def parse_description(raw, location, peer):
             endpoint(url, peer)
             return {"name":dev.findtext("{*}friendlyName",peer)[:120],
                     "model":dev.findtext("{*}modelName","")[:120],
+                    "udn":dev.findtext("{*}UDN","")[:180],
                     "peer":peer,"control":url,"service":st}
     return None
 

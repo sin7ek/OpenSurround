@@ -34,7 +34,7 @@ def test_noise():
         assert w.getnframes()==8*RATE
         samples=np.frombuffer(w.readframes(w.getnframes()),dtype="<i2").reshape(-1,2)
     assert not samples[:,1].any()
-    assert np.max(np.abs(samples))<=2100
+    assert np.max(np.abs(samples)) == pytest.approx(32767 * 10**(-12/20),abs=2)
 
 
 def test_renderer_description():

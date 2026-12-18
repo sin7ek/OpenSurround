@@ -143,7 +143,7 @@ class AcousticLab:
                     "meter":self.meter,"result":self.result,"mode":self.mode,
                     "meter_time":self.meter_time}
 
-    def start(self, seconds=10, sweep_request=None, playback=None, level_channel=None):
+    def start(self, seconds=10, sweep_request=None, playback=None, level_channel=None, channel_calibration=None):
         if type(seconds) is not int or not 1 <= seconds <= 30:
             raise ValueError("Capture duration must be 1–30 seconds")
         with self.lock:
@@ -157,9 +157,9 @@ class AcousticLab:
             self.stop_event.clear()
             self.hold = None
             self.meter_time = None
-            threading.Thread(target=self.capture,args=(devices[0]["device"],seconds,sweep_request,playback,level_channel),daemon=True).start()
+            threading.Thread(target=self.capture,args=(devices[0]["device"],seconds,sweep_request,playback,level_channel,channel_calibration),daemon=True).start()
 
-    def start_sweep(self, kind, channel, orientation, volume_ack, label='', playback=None, metadata=None):
+    def start_sweep(self, kind, channel, orientation, volume_ack, label='', playback=None, metadata=None, channel_calibration=None):
         from acoustic_library import validate_metadata
         metadata = validate_metadata(metadata)
         from acoustic_session import reference
@@ -176,9 +176,10 @@ class AcousticLab:
             profile = next((p for p in self.profiles() if p["orientation"] == orientation), None)
             if profile is None:
                 raise ValueError("Import the selected microphone calibration first")
-            self.start(20, (kind, channel, profile, label, metadata), playback)
+            self.start(20, (kind, channel, profile, label, metadata), playback,
+                       channel_calibration=channel_calibration)
 
-    def capture(self, device, seconds, sweep_request=None, playback=None, level_channel=None):
+    def capture(self, device, seconds, sweep_request=None, playback=None, level_channel=None, channel_calibration=None):
         playback_thread = None
         playback_errors = []
         def play_after_capture():
@@ -237,6 +238,8 @@ class AcousticLab:
             result = {"state":"completed","seconds":seconds,"frames":len(samples),
                       "channels":levels(samples),"finished":time.time(),
                       "units":"dBFS (not calibrated SPL)"}
+            if channel_calibration is not None:
+                result["channel_calibration"] = channel_calibration
             if level_channel is not None:
                 from acoustic_playback import evaluate_level
                 result["level"] = evaluate_level(samples[:,level_channel])
@@ -249,6 +252,11 @@ class AcousticLab:
                 response = analyze_capture(samples, kind, channel, profile, playback.peak_dbfs if playback else -30)
                 if playback:
                     response["signal"] = playback.signal_stats
+                if channel_calibration is not None:
+                    from acoustic_channels import profile_identity
+                    response["channel_calibration"] = channel_calibration
+                    response["calibration_sha256"] = profile_identity(profile)
+                    response["capture_device"] = {"alsa":device,"rate":RATE,"format":"S24_3LE"}
                 result["response"] = self.library.save(response, label, metadata)
         except Exception as exc:
             result = {"state":"failed","error":str(exc),"finished":time.time()}

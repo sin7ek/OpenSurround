@@ -83,7 +83,7 @@ class MeasurementLibrary:
         for path in self.directory.glob("*.json"):
             try:
                 run = self.read(path.stem)
-                rows.append({**{k: run[k] for k in ("id","created","label","kind","correlation")}, "protected": bool(run.get("protected", False)), "metadata": run.get("metadata", {})})
+                rows.append({**{k: run[k] for k in ("id","created","label","kind","correlation")}, "protected": bool(run.get("protected", False)), "metadata": run.get("metadata", {}), **({"channel_calibration": run["channel_calibration"]} if "channel_calibration" in run else {})})
             except (OSError, ValueError, KeyError):
                 continue
         return sorted(rows, key=lambda x:x["created"], reverse=True)
@@ -120,7 +120,7 @@ class MeasurementLibrary:
         for path in directory.glob("*.json"):
             try:
                 run = json.loads(path.read_text())
-                rows.append({**{k: run[k] for k in ("id","created","label","kind","correlation")}, "protected": bool(run.get("protected", False)), "metadata": run.get("metadata", {})})
+                rows.append({**{k: run[k] for k in ("id","created","label","kind","correlation")}, "protected": bool(run.get("protected", False)), "metadata": run.get("metadata", {}), **({"channel_calibration": run["channel_calibration"]} if "channel_calibration" in run else {})})
             except (OSError, ValueError, KeyError):
                 continue
         return sorted(rows, key=lambda x:x["created"], reverse=True)

@@ -7,14 +7,15 @@ import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 from acoustic_session import sweep_wav
+from acoustic_channels import NOISE_PEAKS
 
 RATE = 48000
 
 
-def noise_wav(kind, peak_dbfs=-24):
-    if peak_dbfs not in (-30,-24,-21,-18,-15,-12):
+def noise_wav(kind, peak_dbfs=-12):
+    if peak_dbfs not in NOISE_PEAKS:
         raise ValueError('Invalid test signal level')
-    if kind not in ("left","right","sub","combined"):
+    if kind not in ("left","right","sub","combined","mono"):
         raise ValueError("Invalid channel selection")
     n = RATE * 8
     rng = np.random.default_rng(42)
