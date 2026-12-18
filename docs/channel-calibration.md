@@ -65,23 +65,69 @@ Works with the ordinary HA REST API and integrations including
 [mjcumming/wiim](https://github.com/mjcumming/wiim). No HA installation, token,
 or integration is required for basic measurements.
 
-Create a long-lived access token in a dedicated non-admin HA user account
-where feasible (the token inherits that account's permissions).
-Store it only on the acoustic server, in a file accessible only by its user.
-For example:
+### Recommended: configure in OpenAcoustic Lab Settings
+
+1. In Home Assistant, open your user profile, go to **Security**,
+   and find **Long-Lived Access Tokens**. Create a token named
+   `OpenAcoustic Lab` and copy it while it is displayed. Use a dedicated
+   non-admin HA user where feasible; the token inherits its account's
+   permissions.
+2. Open **OpenAcoustic Lab → Settings → Home Assistant**. Enter the local
+   Home Assistant origin (for example `http://homeassistant.local:8123`)
+   in **Home Assistant URL** and paste the token into **Access token**.
+   The password field hides the value. Do not copy the token into a chat,
+   source repository, or report.
+3. Click **Save & test**. The server verifies that the HA state endpoint
+   is readable before replacing existing settings. If authentication or
+   connectivity fails, check the URL/token and try again. A failed
+   update leaves the previous saved connection unchanged.
+4. The credentials are stored in the server user's
+   `~/.config/opensurround/acoustic-ha.json` (mode 0600, atomic writes).
+   The token is not returned by the settings API, stored in the browser,
+   or written in measurement JSON. On the existing HTTP-only dashboard,
+   token submission and password authentication are not encrypted; use
+   only a trusted LAN or a secure tunnel. The HA connection itself
+   supports HTTPS with normal certificate validation. HTTP sends the
+   bearer token in cleartext.
+5. The ordinary OpenAcoustic Lab startup command now loads the saved
+   configuration, without any HA flags. Use **Test saved connection**
+   to check it, or **Disable & forget saved token** to disable HA and
+   remove its saved token. This does not revoke the access token in HA
+   or delete any separately created legacy token file. Revoke the token
+   in HA if it is no longer needed.
+
+If you already launched using the HA flags below, Settings displays the
+configured URL and a blank password field. Click Save & test with the
+token blank to persist the existing connection. A new token is
+required if the origin changes, so an old secret is never silently sent
+to a different server. Stored UI settings (including an explicitly
+disabled state) take precedence over CLI/environment HA flags on restart.
+Use `--ha-config-file` or `OPENACOUSTIC_HA_CONFIG_FILE` for a different
+private config file.
+
+### Advanced: legacy command-line configuration
+
+For headless setups, the earlier token-file method remains supported if
+there is no saved UI configuration. In the NUC SSH terminal:
 
 ```sh
 install -d -m 700 ~/.config/opensurround
 umask 077
-read -rsp 'HA access token: ' HA_TOKEN; echo
+read -rsp 'HA access token: ' HA_TOKEN
+```
+
+At the **HA access token:** prompt, paste the token copied from HA and
+press Enter. Nothing appears on the screen. Then run:
+
+```sh
+echo
 printf '%s\n' "$HA_TOKEN" > ~/.config/opensurround/acoustic-ha.token
 unset HA_TOKEN
 chmod 600 ~/.config/opensurround/acoustic-ha.token
 ```
 
-Append these options to the **existing** OpenAcoustic startup command,
-using your own local HA origin. Prefer HTTPS with a trusted certificate
-where available; HTTP transmits the bearer token in cleartext on the LAN.
+Append both options to the **existing** OpenAcoustic startup command,
+using your own local HA origin:
 
 ```sh
 --ha-url http://homeassistant.local:8123 \
@@ -89,9 +135,10 @@ where available; HTTP transmits the bearer token in cleartext on the LAN.
 ```
 
 Alternatively use the server-side environment variables
-`OPENACOUSTIC_HA_URL` and `OPENACOUSTIC_HA_TOKEN_FILE`. Never enter the
-token in the browser or store it in Git or a measurement report. Use both
-options or neither.
+`OPENACOUSTIC_HA_URL` and `OPENACOUSTIC_HA_TOKEN_FILE`.
+The actual token is never a command-line argument.
+
+### Map speakers and capture metadata
 
 1. Open Channel Calibration and scan DLNA as usual.
 2. Select **Find HA players**; explicitly map the relevant WiiM
@@ -126,6 +173,8 @@ git pull --ff-only origin feature/acoustic-lab
 # Use the same Python interpreter as the existing OpenAcoustic service:
 python -m unittest discover -s tests -p 'test_acoustic_channel*.py' -v
 python -m compileall -q tools
+# Optional UI DOM-contract test (no real browser required):
+node tests/test_ha_settings_ui.js
 # Restart the existing OpenAcoustic Lab service and refresh the browser.
 ```
 

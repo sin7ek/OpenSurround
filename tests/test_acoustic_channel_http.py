@@ -101,7 +101,8 @@ class ChannelHttpTests(unittest.TestCase):
         self.addCleanup(self.ha.shutdown)
         token_file=Path(self.tmp.name)/"ha.token";token_file.write_text("mock-ha-token");token_file.chmod(0o600)
         env=dict(os.environ,OPENACOUSTIC_HA_URL=f"http://127.0.0.1:{self.ha.server_port}",
-                 OPENACOUSTIC_HA_TOKEN_FILE=str(token_file))
+                 OPENACOUSTIC_HA_TOKEN_FILE=str(token_file),
+                 OPENACOUSTIC_HA_CONFIG_FILE=str(Path(self.tmp.name)/"ha-settings.json"))
         self.proc=subprocess.Popen([sys.executable,__file__,"--mock",str(port),self.tmp.name],
                                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env)
         self.addCleanup(self.stop)
@@ -128,6 +129,41 @@ class ChannelHttpTests(unittest.TestCase):
                 return s["result"]
             time.sleep(.05)
         self.fail("Capture did not complete")
+    def test_ha_settings_http_save_test_disable_and_secret_redaction(self):
+        path="/api/acoustic/ha/settings"
+        old=self.call(path)
+        self.assertEqual(old["source"],"command_line")
+        self.assertTrue(old["has_token"])
+        self.assertNotIn("mock-ha-token",json.dumps(old))
+        # Non-admin/cross-origin requests cannot change credentials.
+        for headers in (
+            {"Content-Type":"application/json"},
+            {"Authorization":self.auth,"Origin":"http://example.test","X-OWS-Token":self.token,"Content-Type":"application/json"},
+            {"Authorization":self.auth,"Origin":self.base,"X-OWS-Token":"wrong","Content-Type":"application/json"}):
+            req=Request(self.base+path,data=json.dumps({"url":old["url"],"token":""}).encode(),headers=headers)
+            with self.assertRaises(HTTPError):urlopen(req,timeout=5)
+        with self.assertRaises(HTTPError):self.call(path,{"url":old["url"]+"1","token":""})
+        with self.assertRaises(HTTPError):self.call(path,{"url":old["url"],"token":"wrong-token"})
+        self.assertEqual(self.call(path),old)
+        saved=self.call(path,{"url":old["url"],"token":""})
+        self.assertEqual(saved["source"],"saved")
+        self.assertEqual(saved["player_count"],1)
+        self.assertNotIn("mock-ha-token",json.dumps(saved))
+        self.assertNotIn("mock-ha-token",json.dumps(self.call("/api/status")))
+        self.assertEqual(self.call("/api/acoustic/ha/test",{})["player_count"],1)
+        private=Path(self.tmp.name)/"ha-settings.json"
+        self.assertEqual(private.stat().st_mode & 0o777,0o600)
+        self.assertEqual(json.loads(private.read_text())["token"],"mock-ha-token")
+        disabled=self.call("/api/acoustic/ha/disable",{})
+        self.assertFalse(disabled["enabled"])
+        self.assertFalse(self.call("/api/status")["acoustic"]["ha_enabled"])
+        self.assertNotIn("token",json.loads(private.read_text()))
+        with self.assertRaises(HTTPError):self.call("/api/acoustic/ha/players",{})
+        # Save a newly entered token without any prior configured connection.
+        enabled=self.call(path,{"url":old["url"],"token":"mock-ha-token"})
+        self.assertTrue(enabled["enabled"])
+        self.assertEqual(enabled["player_count"],1)
+
     def test_channel_gate_and_storage(self):
         d=self.call("/api/acoustic/discover",{"ip":"192.168.10.10"})["devices"][0]
         self.assertIn("identity",d)
@@ -174,7 +210,8 @@ class ChannelHttpTests(unittest.TestCase):
 
     def test_complete_before_after_report_and_ui_assets(self):
         for path,marker in (("/",b"Channel Calibration"),
-                            ("/channel-calibration.js",b"channel_calibration")):
+                            ("/channel-calibration.js",b"channel_calibration"),
+                            ("/ha-settings.js",b"haSave")):
             req=Request(self.base+path,headers={"Authorization":self.auth})
             with urlopen(req,timeout=5) as res:self.assertIn(marker,res.read())
         devices=self.call("/api/acoustic/discover",{"ip":"192.168.10.10"})["devices"]

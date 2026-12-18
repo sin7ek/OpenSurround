@@ -13,7 +13,7 @@ import traceback
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from acoustic_lab import AcousticLab
-from acoustic_ha import HomeAssistant
+from acoustic_ha import HASettings
 from acoustic_channels import (analyze_channels, channel_context, library_metadata,
                                renderer_identity, profile_identity)
 
@@ -25,15 +25,10 @@ def main():
     p.add_argument("--data-dir", type=Path, default=Path.home()/".local/share/opensurround/acoustic")
     p.add_argument("--ha-url", default=os.environ.get("OPENACOUSTIC_HA_URL", ""))
     p.add_argument("--ha-token-file", type=Path, default=os.environ.get("OPENACOUSTIC_HA_TOKEN_FILE"))
+    p.add_argument("--ha-config-file", type=Path, default=os.environ.get(
+        "OPENACOUSTIC_HA_CONFIG_FILE", str(Path.home()/".config/opensurround/acoustic-ha.json")))
     a = p.parse_args()
-    ha = None
-    if a.ha_url or a.ha_token_file:
-        if not a.ha_url or not a.ha_token_file:
-            p.error("Set both --ha-url and --ha-token-file, or neither")
-        try:
-            ha = HomeAssistant(a.ha_url, a.ha_token_file)
-        except ValueError as exc:
-            p.error(str(exc))
+    ha_settings = HASettings(a.ha_config_file, a.ha_url, a.ha_token_file)
     a.enable_tests = True
     acoustic = AcousticLab(a.data_dir)
     dlna_devices = {}
@@ -68,6 +63,7 @@ def main():
     token = secrets.token_urlsafe(32)
     HTML = Path(__file__).with_name("openacoustic.html").read_bytes()
     CHANNEL_JS = Path(__file__).with_name("channel-calibration.js").read_bytes()
+    HA_SETTINGS_JS = Path(__file__).with_name("ha-settings.js").read_bytes()
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
@@ -109,13 +105,26 @@ def main():
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("Invalid request")
-                if self.path == "/api/acoustic/ha/players":
-                    if ha is None:
-                        raise ValueError("Home Assistant is not configured on this server")
+                if self.path in ("/api/acoustic/ha/settings", "/api/acoustic/ha/test",
+                                 "/api/acoustic/ha/disable", "/api/acoustic/ha/players"):
                     with dlna_lock:
                         if acoustic.active:
                             raise RuntimeError("Wait until capture completes")
-                        self.reply_json({"players":ha.players()})
+                        if self.path.endswith("/settings"):
+                            if set(data)!={"url","token"}:
+                                raise ValueError("Enter the HA URL and optional replacement token")
+                            result=ha_settings.save(data["url"],data["token"])
+                            level_pass.clear()
+                        elif self.path.endswith("/disable"):
+                            result=ha_settings.disable()
+                            level_pass.clear()
+                        elif self.path.endswith("/test"):
+                            result=ha_settings.test()
+                        else:
+                            if ha_settings.client is None:
+                                raise ValueError("Home Assistant is not configured on this server")
+                            result={"players":ha_settings.client.players()}
+                        self.reply_json(result)
                     return
                 if self.path == "/api/acoustic/channels":
                     before, after = data.get("before"), data.get("after", [])
@@ -288,7 +297,7 @@ def main():
                                 # an otherwise valid measurement. No device writes.
                                 if ctx.get("ha_entity"):
                                     try:
-                                        ctx["home_assistant"] = (ha.snapshot(ctx["ha_entity"]) if ha else
+                                        ctx["home_assistant"] = (ha_settings.client.snapshot(ctx["ha_entity"]) if ha_settings.client else
                                             {"status":"not_configured","entity_id":ctx["ha_entity"],"retrieved_at":time.time()})
                                     except RuntimeError:
                                         ctx["home_assistant"] = {"status":"read_failed","entity_id":ctx["ha_entity"],
@@ -326,6 +335,12 @@ def main():
                 body, mime = HTML, "text/html; charset=utf-8"
             elif self.path == "/channel-calibration.js":
                 body, mime = CHANNEL_JS, "text/javascript; charset=utf-8"
+            elif self.path == "/ha-settings.js":
+                body, mime = HA_SETTINGS_JS, "text/javascript; charset=utf-8"
+            elif self.path == "/api/acoustic/ha/settings":
+                with dlna_lock:
+                    self.reply_json(ha_settings.status())
+                return
             elif self.path == "/api/acoustic/trash":
                 self.reply_json(acoustic.library.trashed())
                 return
@@ -353,7 +368,10 @@ def main():
             elif self.path == "/api/status":
                 from acoustic_dlna import interfaces
                 data = acoustic.status()
-                data["ha_enabled"] = ha is not None
+                ha_status=ha_settings.status()
+                data["ha_enabled"] = ha_status["enabled"]
+                data["ha_origin"] = ha_status["url"]
+                data["ha_revision"] = ha_status["revision"]
                 try:
                     data["interfaces"] = interfaces()
                 except (OSError, ValueError, subprocess.SubprocessError):

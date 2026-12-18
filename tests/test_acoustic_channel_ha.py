@@ -8,7 +8,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
-from acoustic_ha import HomeAssistant, list_players, snapshot
+from acoustic_ha import HomeAssistant, HASettings, list_players, snapshot
 
 STATES = [
     {"entity_id":"media_player.wiim_pro","state":"idle","last_updated":"2026-01-01T00:00:00Z",
@@ -66,6 +66,39 @@ class HAStateTests(unittest.TestCase):
                     os.chmod(token,0o644)
                     with self.assertRaises(ValueError):HomeAssistant(url,token)
             finally:server.shutdown();thread.join()
+
+    def test_persisted_settings_restart_precedence_and_no_secret_echo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            token=Path(tmp)/"legacy";token.write_text("test-only-token");token.chmod(0o600)
+            path=Path(tmp)/"settings.json"
+            origin="http://127.0.0.1:8123"
+            from unittest.mock import patch
+            cfg=HASettings(path,origin,token)
+            self.assertEqual(cfg.status()["source"],"command_line")
+            self.assertFalse(path.exists())
+            with patch.object(HomeAssistant,"players",return_value=[{}]) as read:
+                with self.assertRaises(ValueError):cfg.save("http://127.0.0.1:8124","")
+                read.assert_not_called()
+                cfg.save(origin,"")
+            self.assertEqual(path.stat().st_mode & 0o777,0o600)
+            self.assertNotIn("test-only-token",json.dumps(cfg.status()))
+            reopened=HASettings(path,"http://127.0.0.1:8124",token)
+            self.assertEqual(reopened.status()["url"],origin)
+            self.assertEqual(reopened.status()["source"],"saved")
+            with patch.object(HomeAssistant,"players",side_effect=RuntimeError("test failed")):
+                with self.assertRaises(RuntimeError):reopened.save(origin,"new-token")
+            self.assertEqual(json.loads(path.read_text())["token"],"test-only-token")
+            reopened.disable()
+            self.assertFalse(HASettings(path,origin,token).status()["enabled"])
+            self.assertNotIn("token",json.loads(path.read_text()))
+            self.assertEqual(token.read_text(),"test-only-token") # legacy file untouched
+            path.chmod(0o644)
+            self.assertEqual(HASettings(path,origin,token).status()["source"],"error")
+            # Repair an unreadable config without reusing its token.
+            broken=HASettings(path,origin,token)
+            with patch.object(HomeAssistant,"players",return_value=[]):
+                broken.save(origin,"replacement")
+            self.assertEqual(path.stat().st_mode & 0o777,0o600)
 
 
 if __name__=="__main__":

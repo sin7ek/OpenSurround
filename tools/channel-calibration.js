@@ -15,7 +15,7 @@
   if(!el('chPosition').value.trim())el('chPosition').value='MLP';
   const session=()=>el('chSession').value.trim()||autoSession;
   const position=()=>el('chPosition').value.trim()||'MLP';
-  let haPlayers=[];
+  let haPlayers=[], haOrigin=saved.haOrigin||"", haRevision=null;
   const haMapping = saved.haMapping && typeof saved.haMapping==='object' ? saved.haMapping : {};
   let devices = [], runs = [], report = null, status = null, pending = null, pass = null,
       sending = false, analyzing = false, stopped = false, selections = {}, readSequence=0;
@@ -23,7 +23,7 @@
   function remember() {
     try {
       const data = Object.fromEntries(fields.map(id=>[id,el(id).value]));
-      data.haMapping=haMapping;
+      data.haMapping=haMapping;data.haOrigin=haOrigin;
       data.mapping = Object.fromEntries(names.map(k=>[k,{
         renderer: rows[k].renderer.value, output:rows[k].output.value,
         gain:rows[k].gain.value,eq:rows[k].eq.value,notes:rows[k].notes.value
@@ -185,6 +185,16 @@
   };
   window.channelView = a => {
     status=a;
+    if(haRevision!==null&&haRevision!==a.ha_revision){
+      pass=null;el('chSafe').checked=false;
+    }
+    haRevision=a.ha_revision;
+    if(a.ha_origin&&a.ha_origin!==haOrigin){
+      if(haOrigin){for(const key of Object.keys(haMapping))delete haMapping[key];haPlayers=[];pass=null;el('chSafe').checked=false;}
+      haOrigin=a.ha_origin;
+      for(const k of names)fillHA(k);
+      remember();
+    }
     el('chHaControls').hidden=!a.ha_enabled;
     const ip=el('chIp'),prior=ip.value;
     const interfaces=a.interfaces||[];

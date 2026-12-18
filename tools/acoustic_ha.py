@@ -11,6 +11,9 @@ import math
 import os
 import re
 import time
+import stat
+import tempfile
+from pathlib import Path
 from urllib.parse import urlsplit
 
 MAX_STATES_BYTES = 16 * 1024 * 1024
@@ -114,31 +117,67 @@ def snapshot(states, entity_id, retrieved_at=None):
     return out
 
 
+def normalized_origin(url):
+    """Canonical HTTP(S) origin. No embedded credentials, paths or query."""
+    try:
+        if not isinstance(url,str) or len(url)>512 or any(ord(c)<33 or ord(c)>126 for c in url):
+            raise ValueError
+        u=urlsplit(url)
+        if (u.scheme not in ("http","https") or not u.hostname or
+                u.username is not None or u.password is not None or
+                u.path not in ("","/") or u.query or u.fragment):
+            raise ValueError
+        port=u.port
+        if port is not None and not 1<=port<=65535:
+            raise ValueError
+        host=u.hostname
+        if not re.fullmatch(r"[a-zA-Z0-9.:-]+",host):
+            raise ValueError
+        host_display="["+host+"]" if ":" in host else host
+        default=443 if u.scheme=="https" else 80
+        return f"{u.scheme}://{host_display}"+(f":{port}" if port and port!=default else "")
+    except (ValueError,TypeError):
+        raise ValueError("HA URL must be an HTTP(S) origin without credentials or path") from None
+
+
+def _private_read(path, limit):
+    """Read a regular, user-owned private file; reject symlinks."""
+    fd=os.open(path, os.O_RDONLY | getattr(os,"O_NOFOLLOW",0) | getattr(os,"O_NONBLOCK",0))
+    with os.fdopen(fd,"r",encoding="utf-8") as f:
+        info=os.fstat(f.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or
+                info.st_uid != os.geteuid()):
+            raise ValueError("HA config/token file must be a private regular file owned by the server user")
+        raw=f.read(limit+1)
+        if len(raw)>limit:
+            raise ValueError("HA config/token file too large")
+        return raw
+
+
 class HomeAssistant:
     def __init__(self, url, token_file):
         try:
-            u = urlsplit(url)
-            if (u.scheme not in ("http", "https") or not u.hostname or
-                    u.username is not None or u.password is not None or
-                    u.path not in ("", "/") or u.query or u.fragment):
-                raise ValueError
-            self.scheme, self.host = u.scheme, u.hostname
-            self.port = u.port or (443 if u.scheme == "https" else 80)
-        except (ValueError, TypeError):
-            raise ValueError("HA URL must be an HTTP(S) origin without credentials or path") from None
-        try:
-            with open(token_file, encoding="utf-8") as f:
-                if os.fstat(f.fileno()).st_mode & 0o077:
-                    raise ValueError("HA token file must not be readable by group or others")
-                token = f.read(4097).strip()
-            if not token or len(token)>4096 or any(c.isspace() for c in token):
-                raise ValueError("Invalid HA token file")
-        except OSError:
+            token=_private_read(token_file,4096).strip()
+        except (OSError,UnicodeError):
             raise ValueError("Cannot read HA token file") from None
-        self._token = token
+        self._configure(url,token)
+
+    @classmethod
+    def from_token(cls,url,token):
+        client=cls.__new__(cls)
+        client._configure(url,token)
+        return client
+
+    def _configure(self,url,token):
+        self.url=normalized_origin(url)
+        u=urlsplit(self.url)
+        self.scheme,self.host,self.port=u.scheme,u.hostname,u.port or (443 if u.scheme=="https" else 80)
+        if not isinstance(token,str) or not re.fullmatch(r"[!-~]{1,4096}",token):
+            raise ValueError("Invalid Home Assistant access token")
+        self._token=token
 
     def _states(self):
-        # Direct fixed-origin request: no redirects, no browser-chosen URL and
+        # Direct configured-origin request: no redirects and
         # no service calls. HTTPS uses standard certificate verification.
         conn_class = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
         conn = conn_class(self.host, self.port, timeout=4)
@@ -166,3 +205,103 @@ class HomeAssistant:
 
     def snapshot(self, entity_id):
         return snapshot(self._states(), entity_id)
+
+
+class HASettings:
+    """Persistent settings managed by the authenticated local dashboard.
+
+    A saved config (including disabled) wins over legacy CLI/environment
+    arguments. No settings response ever returns the bearer token.
+    """
+    def __init__(self,path,legacy_url="",legacy_token_file=None):
+        self.path=Path(path)
+        self.client=None
+        self.source="not_configured"
+        self.error=""
+        self.revision=0
+        try:
+            raw=_private_read(self.path,8192)
+        except FileNotFoundError:
+            if legacy_url or legacy_token_file:
+                try:
+                    if not legacy_url or not legacy_token_file:
+                        raise ValueError("Set both --ha-url and --ha-token-file, or neither")
+                    self.client=HomeAssistant(legacy_url,legacy_token_file)
+                    self.source="command_line"
+                except ValueError:
+                    self.source="error"
+                    self.error="Legacy HA configuration invalid; replace it in Settings."
+            return
+        except (OSError,ValueError,UnicodeError):
+            self.source="error"
+            self.error="Saved HA configuration unreadable; replace it in Settings."
+            return
+        try:
+            data=json.loads(raw)
+            if not isinstance(data,dict) or data.get("version")!=1 or type(data.get("enabled")) is not bool:
+                raise ValueError
+            if data["enabled"]:
+                self.client=HomeAssistant.from_token(data.get("url"),data.get("token"))
+                self.source="saved"
+            else:
+                self.source="disabled"
+        except (ValueError,TypeError):
+            self.source="error"
+            self.error="Saved HA configuration invalid; replace it in Settings."
+
+    def status(self):
+        client=self.client
+        return dict(enabled=client is not None, url=client.url if client else "",
+                    has_token=client is not None, source=self.source, error=self.error,
+                    revision=self.revision)
+
+    def _write(self,data):
+        """Atomic replace; mode 0600 even if the caller's umask is permissive."""
+        temp=None
+        try:
+            self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+            fd,temp=tempfile.mkstemp(prefix=".acoustic-ha-",dir=self.path.parent)
+            with os.fdopen(fd,"w",encoding="utf-8") as f:
+                os.fchmod(f.fileno(),0o600)
+                json.dump(data,f,separators=(",",":"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp,self.path)
+        except OSError:
+            raise RuntimeError("Could not save private HA settings on the server") from None
+        finally:
+            if temp is not None:
+                try:os.unlink(temp)
+                except FileNotFoundError:pass
+
+    def save(self,url,token):
+        origin=normalized_origin(url)
+        if token=="":
+            if self.client is None or self.client.url!=origin:
+                raise ValueError("Enter a new HA token when setting or changing the URL")
+            token=self.client._token
+        client=HomeAssistant.from_token(origin,token)
+        # Test candidate credentials before replacement. Existing connection
+        # and file remain unchanged on failure.
+        players=client.players()
+        self._write(dict(version=1,enabled=True,url=origin,token=token))
+        self.client=client
+        self.source="saved"
+        self.error=""
+        self.revision+=1
+        return dict(self.status(),player_count=len(players))
+
+    def test(self):
+        if self.client is None:
+            raise ValueError("Save Home Assistant settings first")
+        return dict(self.status(),player_count=len(self.client.players()))
+
+    def disable(self):
+        # Persist an explicit disabled state so old CLI flags cannot
+        # silently re-enable HA on the next launch.
+        self._write(dict(version=1,enabled=False))
+        self.client=None
+        self.source="disabled"
+        self.error=""
+        self.revision+=1
+        return self.status()
