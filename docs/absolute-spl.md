@@ -63,3 +63,18 @@ All tests are synthetic and make no audio or hardware connections.
 Reference conventions: THX FAQ (internal 75 dB test tones),
 https://www.thx.com/faq/ ; REW microphone calibration help,
 https://www.roomeqwizard.com/help/help_en-GB/html/calfiles.html .
+
+## Passive capture preview
+
+The existing microphone page now has an experimental SPL section. Import the
+matching orientation profile, select the actual hardware capture channel,
+choose 1–30 seconds, and enter an independently established PCM RMS-to-SPL
+offset plus its provenance (including capture gain). No offset is prefilled.
+A passive capture uses the same exclusive microphone lease and ALSA format as
+existing measurement captures. No playback is triggered and no renderer
+settings or volume are changed. The in-memory result contains finite-block
+LAeq, LCeq and LZeq, selected channel, calibration fingerprint, band, duration,
+capture format and operator-reported offset provenance. Invalid or clipped
+captures fail; the result is not a certified sound level or hearing safety
+assessment. The live dBFS monitor and relative measurement library are
+unchanged. No persistent SPL export, live SPL or reference playback yet.
