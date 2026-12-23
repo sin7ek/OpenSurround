@@ -164,7 +164,7 @@ class AcousticLab:
             self.mode = None
             raise
 
-    def start(self, seconds=10, sweep_request=None, playback=None, level_channel=None, channel_calibration=None):
+    def start(self, seconds=10, sweep_request=None, playback=None, level_channel=None, channel_calibration=None, spl_request=None):
         if type(seconds) is not int or not 1 <= seconds <= 30:
             raise ValueError("Capture duration must be 1–30 seconds")
         with self.lock:
@@ -175,11 +175,27 @@ class AcousticLab:
                 raise RuntimeError("Connect exactly one supported USB measurement microphone")
             lease = MicrophoneLease(self.mic_lock_path)
             self.active, self.result, self.meter = True, None, None
-            self.mode = "level" if level_channel is not None else ("sweep" if sweep_request else "capture")
+            self.mode = "level" if level_channel is not None else ("sweep" if sweep_request else ("spl" if spl_request else "capture"))
             self.stop_event.clear()
             self.hold = None
             self.meter_time = None
-            self._launch_capture(lease, self.capture, (devices[0]["device"],seconds,sweep_request,playback,level_channel,channel_calibration))
+            self._launch_capture(lease, self.capture, (devices[0]["device"],seconds,sweep_request,playback,level_channel,channel_calibration,spl_request))
+
+    def start_spl(self, seconds, channel, orientation, offset_db, provenance):
+        """Passive, finite estimate; never starts audio playback."""
+        if type(channel) is not int or channel not in (0, 1):
+            raise ValueError("Select microphone hardware channel")
+        if type(orientation) is not int or orientation not in (0, 90):
+            raise ValueError("Select calibration orientation")
+        if type(offset_db) not in (float, int) or not math.isfinite(offset_db) or not 60 <= offset_db <= 180:
+            raise ValueError("Enter an explicit SPL offset (60–180 dB)")
+        if not isinstance(provenance, str) or not provenance.strip() or len(provenance) > 160:
+            raise ValueError("Describe the calibration anchor and capture gain")
+        with self.lock:
+            profile = next((p for p in self.profiles() if p["orientation"] == orientation), None)
+            if profile is None:
+                raise ValueError("Import the selected microphone calibration first")
+            self.start(seconds, spl_request=(channel, profile, offset_db, provenance.strip()))
 
     def start_sweep(self, kind, channel, orientation, volume_ack, label='', playback=None, metadata=None, channel_calibration=None):
         from acoustic_library import validate_metadata
@@ -201,7 +217,7 @@ class AcousticLab:
             self.start(20, (kind, channel, profile, label, metadata), playback,
                        channel_calibration=channel_calibration)
 
-    def capture(self, device, seconds, sweep_request=None, playback=None, level_channel=None, channel_calibration=None):
+    def capture(self, device, seconds, sweep_request=None, playback=None, level_channel=None, channel_calibration=None, spl_request=None):
         playback_thread = None
         playback_errors = []
         def play_after_capture():
@@ -260,6 +276,16 @@ class AcousticLab:
             result = {"state":"completed","seconds":seconds,"frames":len(samples),
                       "channels":levels(samples),"finished":time.time(),
                       "units":"dBFS (not calibrated SPL)"}
+            if spl_request is not None:
+                from acoustic_spl import measure_spl
+                from acoustic_channels import profile_identity
+                channel, profile, offset_db, provenance = spl_request
+                result["spl"] = measure_spl(samples[:, channel], profile, offset_db)
+                result["spl"].update({"calibration_sha256": profile_identity(profile),
+                                      "orientation": profile["orientation"],
+                                      "channel": channel, "provenance": provenance,
+                                      "capture_device": {"alsa": device, "rate": RATE, "format": "S24_3LE"},
+                                      "validation": "operator-supplied offset; not independently validated"})
             if channel_calibration is not None:
                 result["channel_calibration"] = channel_calibration
             if level_channel is not None:
@@ -376,3 +402,4 @@ class AcousticLab:
                 self.process = None
                 if error:
                     self.result = {"state":"failed","error":error,"finished":time.time()}
+
