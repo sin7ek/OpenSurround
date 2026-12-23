@@ -315,6 +315,14 @@ def main():
                             level_pass.clear()
                     self.reply_json({"accepted":True})
                     return
+                if self.path == "/api/acoustic/spl":
+                    with dlna_lock:
+                        acoustic.start_spl(data.get("seconds"), data.get("channel"),
+                                           data.get("orientation"), data.get("offset_db"),
+                                           data.get("provenance"))
+                        level_pass.clear()
+                    self.reply_json({"accepted":True})
+                    return
                 if self.path == "/api/acoustic/capture":
                     with dlna_lock:
                         level_pass.clear()
@@ -400,3 +408,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
