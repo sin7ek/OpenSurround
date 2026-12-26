@@ -163,3 +163,23 @@ never two independent phone recordings.
 ## Security / compatibility note
 
 This prototype enables transitional/non-compliant Sendspin compatibility and automatically approves the selected clients for unpaired playback. That is convenient for a LAN lab test, not appropriate as a finished security model. Never commit `.opensurround/` state (it contains your private server identity and pairing store).
+
+## Experimental DLNA renderer probe
+
+An isolated diagnostic CLI, not a production transport adapter. Run on a LAN host with Python 3.12+:
+
+```bash
+python3 -m venv .venv-dlna
+.venv-dlna/bin/pip install -r tools/requirements-dlna.txt
+.venv-dlna/bin/python tools/dlna_probe.py --bind YOUR_LAN_IP
+```
+
+Repeat `--target RENDERER_IP` once or twice to inspect AVTransport, RenderingControl and ConnectionManager. For playback, first manually ungroup both spare receivers, stop playback, set volume at most 15 and confirm:
+
+```bash
+.venv-dlna/bin/python tools/dlna_probe.py --bind YOUR_LAN_IP \\
+  --target FIRST_IP --target SECOND_IP --play --standalone-confirmed \\
+  --report dlna-test.json
+````
+
+Serves two independent ten-second stereo synthetic WAV files (440/660 Hz bursts, about -30 dBFS), port 23919 by default, with HTTP Range support and source-IP restrictions. The CLI logs control dispatch/acknowledgments, HTTP fetch and state; it best-effort stops only its own URI. It does not restore a previous URI, change group membership or set volume. Confirm standalone state yourself. SOAP/HTTP timestamps are not acoustic synchronization; use independent recordings for offset/drift. Some devices may reject WAV or empty URI metadata; this is a hardware validation gate, not evidence of incompatibility with all DLNA. Local reports contain IPs; do not publish without redacting. Test doubles: `.venv-dlna/bin/python tools/test_dlna_probe.py`.
