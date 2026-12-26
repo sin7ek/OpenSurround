@@ -27,13 +27,13 @@ experimental protocol research; only verified capabilities enter OpenSurround.
   per-output DSP, common presentation timeline, transport and device clocks.
   Keep Sendspin/RTP paths intact; introduce adapters without assuming that
   all receivers support timed playback or feedback.
-- [ ] **DLNA/UPnP DMR PoC:** discover and explicitly select two standalone
+- [ ] **DLNA/UPnP DMR PoC (CLI implemented, hardware validation pending):** discover and explicitly select two standalone
   receivers; read ConnectionManager protocol info, AVTransport and
   RenderingControl descriptions; serve separately routed, immutable
   PCM/FLAC test streams via a bounded LAN HTTP server. Test SetAVTransportURI,
   readiness, parallel Play, Stop, state/events, range/length compatibility
   and restore user state with consent. Use [async-upnp-client](https://github.com/StevenLooman/async_upnp_client)
-  rather than writing another UPnP stack. Start on spare players with low
+  rather than writing another UPnP stack. Initial prototype: `tools/dlna_probe.py` (SSDP, capabilities, separate synthetic WAV, opt-in Play/Stop, HTTP Range and timing logs; existing URI not restored). Start on spare players with low
   volume and no automatic group modifications.
 - [ ] **DLNA timing acceptance:** measure 10 repeat starts, offset variance,
   dropouts and relative drift for at least 10 minutes with an independent
@@ -43,7 +43,7 @@ experimental protocol research; only verified capabilities enter OpenSurround.
   sample synchronization; do not promise cinema latency or lip-sync.
 - [ ] **Native Linkplay adapter:** use OpenWiiM Lab's observed WMRM sessions
   and codec evidence. Implement an offline independent mono-frame encoder
-  with synthetic vectors first; establish TCP session negotiation, clock,
+  with synthetic vectors first (offline encoder and capture diagnostic implemented in OpenWiiM Lab); establish TCP session negotiation, clock,
   UDP metadata and receiver acceptance on one spare device before any
   live multi-node sender. No packet replay, firmware modification or
   speculative session writes. Compare against DLNA and existing Sendspin
