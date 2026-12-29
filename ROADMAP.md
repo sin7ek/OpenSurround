@@ -64,3 +64,12 @@ Prior art / references:
 - [UPnP AVTransport specification](https://upnp.org/specs/av/UPnP-av-AVTransport-v2-Service-20060531.pdf)
   for control/action semantics.
 - [OpenWiiM Lab transport research](https://github.com/sin7ek/openwiim-lab/blob/main/docs/TRANSPORT_RESEARCH.md).
+
+## Home-theater transport priority — 2026-12-29
+
+- Prioritize the existing native Rust receiver/transport research for Android and potential Linux nodes. Sendspin remains optional for music and as a comparison baseline, not the primary cinema transport. Retain the native Android acceptance gate and existing management workflow.
+- OpenWiiM Master V6 has passed a 120-second four-physical-receiver generated-PCM smoke test: full digital payload verification and matching 48 kHz renderer logs, without logged underruns/XRUN/sync loss. Paced external FIFO, real input and acoustic synchronization remain separate gates.
+- Define a transport-neutral presentation sample index and relate it to each transport's monotonic clock. For the Rust receiver, evaluate bounded jitter buffering, drift correction, timestamped native output and Android audio latency/underrun telemetry. Measure capture-to-output latency and relative acoustic timing with one recorder. Do not equate transport timestamp alignment with DAC sync or lip sync.
+- Use the existing transport research first; do not create a replacement Android stack simply to switch protocols. Independent native WMRM receiver compatibility and WiiM Home discovery are optional later experiments.
+
+Tracking: [hybrid Rust/WiiM receiver issue #4](https://github.com/sin7ek/OpenSurround/issues/4).
